@@ -28,7 +28,6 @@ pip uninstall torch -y
 pip install torch torchvision --index-url https://download.pytorch.org/whl/cu128
 pip install rlhook
 ```
-*(You can also generate a custom install command for older CUDA versions at [pytorch.org](https://pytorch.org)).*
 
 ---
 
