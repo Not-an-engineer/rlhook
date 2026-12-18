@@ -19,7 +19,16 @@ Stop wrestling with Gymnasium boilerplate, observation spaces, and policy config
 ```bash
 pip install rlhook
 ```
-*(Want NVIDIA GPU acceleration on Windows? Install CUDA-enabled PyTorch first from [pytorch.org](https://pytorch.org)).*
+
+### Enabling NVIDIA GPU Acceleration (Windows)
+By default, `pip` installs the CPU version of PyTorch on Windows. To unlock NVIDIA GPU acceleration (including RTX 40-series and 50-series cards), install CUDA-enabled PyTorch first:
+
+```bash
+pip uninstall torch -y
+pip install torch torchvision --index-url https://pytorch.org
+pip install rlhook
+```
+*(You can also generate a custom install command for older CUDA versions at [pytorch.org](https://pytorch.org)).*
 
 ---
 
