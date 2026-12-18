@@ -73,6 +73,23 @@ ai.watch(episodes=3, render_fn=lambda: print("Position:", pos))
 
 ---
 
+## Multi-Core Parallel Training
+To train across multiple CPU cores simultaneously, wrap your game state inside a factory function and pass it to `RLHook.parallel(...)`:
+
+```python
+from rlhook import RLHook
+
+def build_env():
+    s = {"x": 0}
+    return RLHook(lambda: [s["x"]], lambda: s.update(x=0), lambda: float(s["x"]), lambda: s["x"] >= 5).action("Step", lambda: s.update(x=s["x"] + 1))
+
+if __name__ == "__main__":
+    ai = RLHook.parallel(build_env)
+    ai.train(steps=100_000, cores=8)
+```
+
+---
+
 ## API Reference
 
 ### `RLHook(...)`
@@ -90,7 +107,8 @@ ai.watch(episodes=3, render_fn=lambda: print("Position:", pos))
 
 ### Methods
 * **`.action(name, fn)`** — Registers a button or move. Supports method chaining.
-* **`.train(steps=50_000, save_every=25_000, resume=False, render_fn=None, render_every=1)`** — Validates your functions, trains the AI with a live progress bar, saves backups to `./checkpoints/`, and saves the final model on completion or `Ctrl + C`.
+* **`.train(steps=50_000, cores=1, save_every=25_000, resume=False, render_fn=None, render_every=1)`** — Runs a sanity check, trains across 1 or more CPU cores with a progress bar, saves backups to `./checkpoints/`, and saves the final model on completion or `Ctrl + C`.
 * **`.watch(render_fn=None, episodes=None)`** — Runs the trained AI indefinitely (or for `episodes` rounds).
 * **`.act(execute=True)`** — Picks and optionally executes a single move. Ideal for plugging into an existing game loop.
 * **`.check()`** — Runs a 1-step sanity test on your functions without training.
+* **`RLHook.parallel(make_env_fn)`** — Creates a multi-core trainer from a function that returns a fresh `RLHook` instance.

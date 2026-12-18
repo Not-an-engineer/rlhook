@@ -5,6 +5,7 @@ import numpy as np
 import torch
 from stable_baselines3 import PPO
 from stable_baselines3.common.callbacks import CheckpointCallback
+from stable_baselines3.common.vec_env import DummyVecEnv, SubprocVecEnv
 
 class RLHook(gym.Env):
     def __init__(
@@ -17,6 +18,7 @@ class RLHook(gym.Env):
         brain_size=(256, 256),  # Neural network layer sizes
         learning_rate=3e-4,     # How fast the AI learns
         model_path="rlhook_brain",
+        _make_fn=None,          # Internal factory for multi-core mode
     ):
         super().__init__()
         self.obs_fn = obs_fn
@@ -26,6 +28,7 @@ class RLHook(gym.Env):
         self.brain_size = list(brain_size)
         self.learning_rate = learning_rate
         self.model_path = model_path
+        self._make_fn = _make_fn
         self.actions = []
         self.model = None
         self._built = False
@@ -37,6 +40,15 @@ class RLHook(gym.Env):
             self.device = "cuda" if torch.cuda.is_available() else "cpu"
         else:
             self.device = device
+
+    @classmethod
+    def parallel(cls, make_env_fn, **kwargs):
+        """Create a multi-core ready trainer from a function that returns a fresh RLHook."""
+        template = make_env_fn()
+        template._make_fn = make_env_fn
+        for k, v in kwargs.items():
+            setattr(template, k, v)
+        return template
 
     def action(self, name, fn):
         """Register a button/move. Supports chaining: ai.action('L', left).action('R', right)"""
@@ -92,7 +104,11 @@ class RLHook(gym.Env):
             obs = obs.reshape(1)
         return obs, float(self.reward_fn()), bool(self.done_fn()), False, {}
 
-    def train(self, steps=50_000, save_every=25_000, resume=False, render_fn=None, render_every=1):
+    def _init_worker(self):
+        self._build_spaces()
+        return self
+
+    def train(self, steps=50_000, cores=1, save_every=25_000, resume=False, render_fn=None, render_every=1):
         self.render_fn = render_fn
         self.render_every = max(1, int(render_every))
         self._step_count = 0
@@ -102,17 +118,28 @@ class RLHook(gym.Env):
         if self.policy_type == "MlpPolicy" and self.device == "cuda":
             run_device = "cpu"
 
+        # Build either 1-core env or parallel multi-core workers
+        if cores > 1:
+            if self._make_fn is None:
+                raise ValueError(
+                    "[rlhook] To use cores > 1, create your trainer with RLHook.parallel(make_game_fn) "
+                    "and put training inside `if __name__ == '__main__':`."
+                )
+            train_env = SubprocVecEnv([lambda: self._make_fn()._init_worker() for _ in range(cores)])
+        else:
+            train_env = DummyVecEnv([lambda: self])
+
         gpu_name = torch.cuda.get_device_name(0) if torch.cuda.is_available() else "None"
-        print(f"[rlhook] Policy: {self.policy_type} | Device: {run_device.upper()} (GPU: {gpu_name})")
+        print(f"[rlhook] Policy: {self.policy_type} | Cores: {cores} | Device: {run_device.upper()} (GPU: {gpu_name})")
 
         if resume and os.path.exists(f"{self.model_path}.zip"):
             print(f"[rlhook] Resuming from {self.model_path}.zip...")
-            self.model = PPO.load(self.model_path, env=self, device=run_device)
+            self.model = PPO.load(self.model_path, env=train_env, device=run_device)
         else:
             policy_kwargs = {} if self.policy_type == "CnnPolicy" else dict(net_arch=self.brain_size)
             self.model = PPO(
                 self.policy_type,
-                self,
+                train_env,
                 device=run_device,
                 learning_rate=self.learning_rate,
                 policy_kwargs=policy_kwargs,
@@ -120,7 +147,7 @@ class RLHook(gym.Env):
             )
 
         checkpoint_cb = CheckpointCallback(
-            save_freq=save_every,
+            save_freq=max(1, save_every // cores),
             save_path="./checkpoints/",
             name_prefix=self.model_path,
         )
@@ -132,6 +159,8 @@ class RLHook(gym.Env):
         finally:
             self.render_fn = None
             self.model.save(self.model_path)
+            if cores > 1:
+                train_env.close()
             print(f"[rlhook] Saved brain to {self.model_path}.zip")
 
     def act(self, execute=True):
@@ -169,5 +198,4 @@ class RLHook(gym.Env):
         except KeyboardInterrupt:
             print("\n[rlhook] Stopped watching.")
 
-# Optional alias so EasyTrainer still works if anyone imports it
 EasyTrainer = RLHook
