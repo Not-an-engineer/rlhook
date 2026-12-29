@@ -2,7 +2,7 @@
 
 Generated from the docstrings by `tools/make_api_docs.py`. The README explains how it fits together.
 
-## `RLHook(obs_fn: Callable, reset_fn: Callable, reward_fn: Union[Callable, Mapping], done_fn: Optional[Callable] = None, device: str = auto, brain_size: Sequence[int] = (256, 256), learning_rate: Any = 0.0003, model_path: str = rlhook_brain, _make_fn: Optional[Callable] = None, *, algorithm: Any = auto, algorithm_params: Optional[Dict[str, Any]] = None, observation: Any = None, image_size: Size = None, grayscale: bool = False, frame_stack: int = 1, normalize: bool = False, policy: Any = auto, policy_params: Optional[Dict[str, Any]] = None, activation: Any = None, features_extractor: Any = None, features_params: Optional[Dict[str, Any]] = None, memory: bool = False, legal_fn: Optional[Callable] = None, truncated_fn: Optional[Callable] = None, time_limit: Optional[int] = None, action_repeat: int = 1, self_play: bool = False, turn_fn: Optional[Callable[[], int]] = None, opponent: Optional[Callable] = None, seed: Optional[int] = None, verbose: int = 1)`
+## `RLHook(obs_fn: Callable, reset_fn: Callable, reward_fn: Union[Callable, Mapping], done_fn: Optional[Callable] = None, device: str = auto, brain_size: Sequence[int] = (256, 256), learning_rate: Any = 0.0003, model_path: str = rlhook_brain, _make_fn: Optional[Callable] = None, *, algorithm: Any = auto, algorithm_params: Optional[Dict[str, Any]] = None, observation: Any = None, image_size: Size = None, grayscale: bool = False, frame_stack: int = 1, normalize: bool = False, policy: Any = auto, policy_params: Optional[Dict[str, Any]] = None, activation: Any = None, features_extractor: Any = None, features_params: Optional[Dict[str, Any]] = None, memory: bool = False, legal_fn: Optional[Callable] = None, truncated_fn: Optional[Callable] = None, time_limit: Optional[int] = None, action_repeat: int = 1, self_play: Union[bool, str] = False, second_brain: Optional[Dict[str, Any]] = None, turn_fn: Optional[Callable[[], int]] = None, opponent: Optional[Callable] = None, seed: Optional[int] = None, verbose: int = 1)`
 
 ```text
 Connects any Python game or simulation to reinforcement learning.
@@ -47,7 +47,10 @@ Args:
     truncated_fn: Returns True to cut an episode short without calling it a real ending.
     time_limit: Cut episodes off after this many decisions.
     action_repeat: Hold each decision for this many game steps.
-    self_play: Train a two-player turn-based game against copies of itself.
+    self_play: For two-player turn-based games. True trains one brain against copies
+        of itself. "separate" trains a brain for each player; they learn in turns.
+    second_brain: With ``self_play="separate"``: settings for player 1 that differ from
+        player 0's, such as ``{"brain_size": (64, 64), "algorithm": "a2c"}``.
     turn_fn: For self-play: returns whose turn it is, 0 or 1. Default: they alternate.
     opponent: For self-play: a function that picks the opponent's move instead.
     seed: Makes training repeatable (on the same machine and versions).
@@ -219,6 +222,12 @@ Which options are allowed right now, as booleans.
 Close the wrapped Gymnasium environment, if there is one.
 ```
 
+### `second (property)`
+
+```text
+Player 1's side in ``self_play="separate"``: an RLHook with its own brain, ``stats`` and settings.
+```
+
 ### `add_opponent(path: str) -> None`
 
 ```text
@@ -275,7 +284,7 @@ Suggested settings for this game, with the reasons. Rough rules of thumb, not a 
 Which algorithm will be used, and why.
 ```
 
-### `train(steps: Optional[int] = None, cores: Union[int, str] = 1, save_every: Optional[int] = 25000, resume: bool = False, render_fn: Optional[Callable] = None, render_every: int = 1, *, episodes: Optional[int] = None, stop_when: "Optional[Callable[[RLHook], bool]]" = None, eval_every: Optional[int] = None, eval_episodes: int = 5, eval_env: "Optional[RLHook]" = None, self_play_every: int = 10000, save_buffer: bool = False, callback: Any = None, progress_bar: bool = True, tensorboard: Optional[str] = None) -> TrainingStats`
+### `train(steps: Optional[int] = None, cores: Union[int, str] = 1, save_every: Optional[int] = 25000, resume: bool = False, render_fn: Optional[Callable] = None, render_every: int = 1, *, episodes: Optional[int] = None, stop_when: "Optional[Callable[[RLHook], bool]]" = None, eval_every: Optional[int] = None, eval_episodes: int = 5, eval_env: "Optional[RLHook]" = None, self_play_every: int = 10000, rounds: int = 10, save_buffer: bool = False, callback: Any = None, progress_bar: bool = True, tensorboard: Optional[str] = None) -> TrainingStats`
 
 ```text
 Train, then save the brain. Ctrl+C stops early and still saves.
@@ -292,6 +301,8 @@ Args:
     eval_every: Test the AI this often, and keep the best as ``<model_path>_best``.
     eval_env: A separate RLHook to test on. Made automatically when possible.
     self_play_every: Steps between new self-play opponents.
+    rounds: With ``self_play="separate"``: how often the two brains take turns learning.
+        ``steps`` then counts for each brain.
     save_buffer: Also save SAC/TD3/DQN memories, so resuming continues smoothly.
     callback: Stable-Baselines3 callback(s).
     tensorboard: Folder for TensorBoard logs (needs ``pip install tensorboard``).
@@ -322,12 +333,16 @@ Stop training after the current step and save. Safe to call from another thread.
 
 ```text
 Save the brain (to ``model_path`` by default). Returns the file name.
+
+With ``self_play="separate"`` this saves both, as ``<path>_player0.zip`` and ``<path>_player1.zip``.
 ```
 
 ### `load(path: Optional[Any] = None) -> "RLHook"`
 
 ```text
-Load a brain (from ``model_path`` by default). Only load files you trust.
+Load a brain (from ``model_path`` by default), or both with ``self_play="separate"``.
+
+Only load files you trust.
 ```
 
 ### `act(execute: bool = True, deterministic: bool = True, player: Optional[int] = None) -> Any`
@@ -364,7 +379,9 @@ Measure how well the brain plays. Nothing is learned.
 Args:
     envs: Other RLHooks with the same observations and actions, such as other
         tracks: ``{"city": city_ai, "forest": forest_ai}``. Returns one result each.
-    opponent: For self-play: "random" (default), a brain file, or a function.
+    opponent: For self-play: "random" (default), a brain file, or a function. With
+        ``self_play="separate"`` also "each other". You then get one result per
+        player: ``{0: ..., 1: ...}``.
     max_steps: Give up on an episode after this many decisions.
 ```
 
@@ -622,7 +639,7 @@ A 2D/3D array with spatial meaning that is not a picture, e.g. a board.
 A chunk of samples, (N,) or (N, channels), turned into a spectrogram.
 ```
 
-## `register_algorithm(name: str, cls: type, actions: Iterable[str] = frozenset({multi, discrete, continuous}), off_policy: Optional[bool] = None) -> None`
+## `register_algorithm(name: str, cls: type, actions: Iterable[str] = frozenset({multi, continuous, discrete}), off_policy: Optional[bool] = None) -> None`
 
 ```text
 Make a custom algorithm available as ``RLHook(algorithm=name)``.

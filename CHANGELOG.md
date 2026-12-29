@@ -1,5 +1,11 @@
 ## Changelog
 
+### 1.1.0
+
+* `self_play="separate"`: two-player turn-based games with a brain for each player, and `second_brain` for giving player 1 different settings
+* `train(rounds=...)`, `ai.second`, and `evaluate(opponent="each other")` to go with it
+* Fixed: self-play stopped with an error if a game was over before the AI's first turn. It now starts a new game.
+
 ### 1.0.0
 
 **New**

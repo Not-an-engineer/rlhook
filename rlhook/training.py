@@ -182,6 +182,7 @@ class HookCallback(BaseCallback):
         self.best = -np.inf
         self._norm_batch: Any = None
         self._warned = False
+        self.stopped = False  # True if training ended early on request
 
     def _on_training_start(self) -> None:
         self.t0, self.done0, self.steps0 = time.time(), self.stats.episodes, self.num_timesteps
@@ -232,9 +233,10 @@ class HookCallback(BaseCallback):
                 self.on_best()
         while self.hook._paused and not self.hook._stop:
             time.sleep(0.05)
-        if self.hook._stop or (self.episodes and done >= self.episodes):
-            return False
-        return not (self.stop_when and self.stop_when(self.hook))
+        self.stopped = bool(
+            self.hook._stop or (self.episodes and done >= self.episodes) or (self.stop_when and self.stop_when(self.hook))
+        )
+        return not self.stopped
 
 
 class SelfPlayCallback(BaseCallback):

@@ -269,6 +269,24 @@ ai.evaluate(100, opponent="old.zip") # against another brain
 
 It trains against copies of itself from different moments, plus a random player in a fifth of the games, so surprising moves don't throw it off. If it learns slowly, try `learning_rate=1e-3`. To use an engine instead, pass `opponent=`, a function that returns a move. In your own game against a human, call `ai.act()` when it's the AI's turn.
 
+### A brain for each player
+
+`self_play=True` trains one brain that plays both sides. That's usually best when both sides are alike, as in chess. When they have different jobs, or you want two AIs to compete, give each player its own:
+
+```python
+ai = RLHook(..., self_play="separate", second_brain={"brain_size": (128, 128)})
+
+ai.train(steps=60_000, rounds=10)          # steps are per brain
+ai.evaluate(100)                           # {0: ..., 1: ...}, each against random moves
+ai.evaluate(100, opponent="each other")
+ai.act()                                   # the brain whose turn it is makes the move
+ai.second.stats                            # player 1's side: stats, inspect_model(), raw_output()...
+```
+
+The brains take turns learning: one learns while the other plays without changing, then they swap, `rounds` times. They are saved as `<model_path>_player0.zip` and `<model_path>_player1.zip`.
+
+`second_brain` holds the settings that differ for player 1, such as the algorithm, `brain_size` or `learning_rate`; leave it out to use the same ones. `obs_fn(player)` may return something different for each player, and `legal_fn(player)` can limit what each may do. `examples/cat_and_mouse.py` shows all of this.
+
 ## Many agents at once
 
 For agents that move simultaneously, such as a grid of racing cars or a robot team:
@@ -305,6 +323,7 @@ ai.inspect_model()              # algorithm, size and layers of the brain
 ## Limits
 
 * Self-play is for two players taking turns, and can't be combined with `memory`, `frame_stack` or `action_repeat`.
+* With `self_play="separate"`, `episodes`, `eval_every` and `save_buffer` aren't available in `train`, and both players share one list of controls.
 * `legal_fn` works with actions, choices and toggles, not continuous controls or `memory`.
 * `MultiAgent` runs in one process and doesn't support `memory` or `action_repeat`.
 * Chess is learnable, but general algorithms like PPO won't get near a real engine, which also searches ahead.
@@ -328,6 +347,12 @@ Pick the right command for your system at [pytorch.org](https://pytorch.org/get-
 Existing code and brains keep working. See the changelog below for the few differences.
 
 ## Changelog
+
+### 1.1.0
+
+* `self_play="separate"`: two-player turn-based games with a brain for each player, and `second_brain` for giving player 1 different settings
+* `train(rounds=...)`, `ai.second`, and `evaluate(opponent="each other")` to go with it
+* Fixed: self-play stopped with an error if a game was over before the AI's first turn. It now starts a new game.
 
 ### 1.0.0
 
