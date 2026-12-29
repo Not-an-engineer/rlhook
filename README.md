@@ -1,113 +1,358 @@
 # rlhook
 
-**Plug-and-play Reinforcement Learning for any Python game, emulator, or custom simulation.**
+**Plug-and-play reinforcement learning for any Python game, simulation or Gymnasium environment.**
 
-Stop wrestling with Gymnasium boilerplate, observation spaces, and policy configs. Just hook four simple functions (`obs`, `reset`, `reward`, `done`) into `RLHook`, register your actions, and call `.train()`.
-
----
-
-## Features
-* **Zero Boilerplate:** No custom `gym.Env` subclasses or space definitions required.
-* **Smart Auto-Configuration:** Automatically selects `CnnPolicy` (for images) or `MlpPolicy` (for numbers/grids) and routes to **GPU (`cuda`)** or **CPU** based on your hardware.
-* **Built-In Safety Nets:** Runs a pre-flight sanity check before training, saves periodic checkpoints, and catches `Ctrl + C` so you never lose progress.
-* **Live Preview & Single-Step Inference:** Watch your AI play in real time during or after training, or call `ai.act()` inside your own game loop.
-
----
-
-## Installation
+Give RLHook four functions (what the AI sees, how to restart, the score, when it's over) and what the AI can do. It picks the algorithm and neural network, trains, saves, and plays.
 
 ```bash
 pip install rlhook
 ```
 
-### Enabling NVIDIA GPU Acceleration (Windows)
-By default, `pip` installs the CPU version of PyTorch on Windows. To unlock NVIDIA GPU acceleration (including RTX 40-series and 50-series cards), install CUDA-enabled PyTorch first:
-
-```bash
-pip uninstall torch -y
-pip install torch torchvision --index-url https://download.pytorch.org/whl/cu128
-pip install rlhook
-```
-
----
-
-## Quick Start
-
-Here is a complete, working example that teaches an AI to walk to a target in ~5 seconds:
+## Quick start
 
 ```python
 from rlhook import RLHook
 
-# 1. Define your game state and controls
 pos = 5
 
-def move_left():
+def move(step):
     global pos
-    pos -= 1
+    pos += step
 
-def move_right():
-    global pos
-    pos += 1
-
-def reset_game():
+def reset():
     global pos
     pos = 5
 
-# 2. Hook your game into RLHook
-ai = (
-    RLHook(
-        obs_fn=lambda: [pos],                          # What the AI sees
-        reset_fn=reset_game,                           # How to restart a round
-        reward_fn=lambda: 10.0 if pos == 10 else -0.1, # Score / feedback
-        done_fn=lambda: pos <= 0 or pos >= 10,         # Game over condition
-    )
-    .action("Left", move_left)
-    .action("Right", move_right)
+ai = RLHook(
+    obs_fn=lambda: [pos],                           # what the AI sees
+    reset_fn=reset,                                 # how to restart
+    reward_fn=lambda: 10.0 if pos == 10 else -0.1,  # score for the last step
+    done_fn=lambda: pos <= 0 or pos >= 10,          # is the round over?
 )
+ai.action("Left", lambda: move(-1)).action("Right", lambda: move(1))
 
-# 3. Train & watch
 ai.train(steps=10_000)
 ai.watch(episodes=3, render_fn=lambda: print("Position:", pos))
 ```
 
----
+Every step runs one action, then calls `obs_fn`, `reward_fn` and `done_fn`, in that order.
 
-## Multi-Core Parallel Training
-To train across multiple CPU cores simultaneously, wrap your game state inside a factory function and pass it to `RLHook.parallel(...)`:
+**Contents:** [Actions](#actions) · [Observations](#observations) · [Rewards](#rewards-and-episodes) · [Training](#training) · [Using a trained AI](#using-a-trained-ai) · [Algorithms](#algorithms) · [Networks](#neural-networks) · [Gymnasium](#gymnasium-and-stable-baselines3) · [Racing](#recipe-racing) · [Chess and self-play](#recipe-chess-and-other-two-player-games) · [Many agents](#many-agents-at-once) · [Debugging](#debugging) · [Limits](#limits) · [GPU](#gpu)
+
+## Actions
+
+**Discrete** actions are buttons: the AI presses exactly one per step.
+**Continuous** controls are dials: the AI sets each one to a number, all at the same time.
+
+| Call | The AI does | Your function gets |
+| :--- | :--- | :--- |
+| `ai.action("Jump", jump)` | presses one of all the `action`s | nothing |
+| `ai.noop()` | may choose to do nothing | - |
+| `ai.combo("Jump right", "Jump", "Right")` | presses several actions as one | - |
+| `ai.control("steering", -1, 1)` | sets a number in a range | the number |
+| `ai.toggle("horn", honk)` | turns a button on or off, independently | `True` / `False` |
+| `ai.choice("gear", ["R", "N", "D"], shift)` | picks one option | the option |
+
+Functions are optional for the last three. Usually it's easier to receive everything at once:
 
 ```python
-from rlhook import RLHook
+ai.control("steering", -1, 1).control("throttle", 0, 1).control("brake", 0, 1).toggle("horn")
 
-def build_env():
-    s = {"x": 0}
-    return RLHook(lambda: [s["x"]], lambda: s.update(x=0), lambda: float(s["x"]), lambda: s["x"] >= 5).action("Step", lambda: s.update(x=s["x"] + 1))
-
-if __name__ == "__main__":
-    ai = RLHook.parallel(build_env)
-    ai.train(steps=100_000, cores=8)
+@ai.on_step
+def drive(c):      # {"steering": 0.35, "throttle": 0.8, "brake": 0.0, "horn": False}
+    car.update(c["steering"], c["throttle"], c["brake"])
 ```
 
----
+* **No limit:** use `None`, as in `ai.control("force", None, None, scale=10)`, where `scale` is a typical size.
+* **Hold a decision:** `RLHook(..., action_repeat=4)` repeats each decision for 4 game steps. `ai.control(..., every=5)` changes only that control every 5 decisions.
+* **Take over:** `ai.override(brake=1.0)`, `ai.release("brake")`, and `ai.stop_controls()` for everything at neutral.
+* **Inspect:** `ai.last_action` is what ran; `ai.last_results` is what your functions returned.
 
-## API Reference
+You can mix all of these. With any continuous control present, on/off buttons become a threshold on a number, and choices become "highest score wins".
 
-### `RLHook(...)`
+## Observations
 
-| Parameter | Default | Description |
-| :--- | :--- | :--- |
-| `obs_fn` | *Required* | Function returning a number, list, or NumPy array representing what the AI sees. |
-| `reset_fn` | *Required* | Function that resets your game to its starting state. |
-| `reward_fn` | *Required* | Function returning a `float` score for the latest step. |
-| `done_fn` | *Required* | Function returning `True` when the round ends, `False` otherwise. |
-| `device` | `"auto"` | `"auto"`, `"cuda"` (NVIDIA GPU), or `"cpu"`. |
-| `brain_size` | `(256, 256)` | Hidden layer sizes for the neural network. |
-| `learning_rate` | `3e-4` | Step size for PPO weight updates. |
-| `model_path` | `"rlhook_brain"` | Filename prefix used when saving/loading `.zip` models. |
+`obs_fn` can return any of these. The type is detected from the first observation, and the size must stay the same.
 
-### Methods
-* **`.action(name, fn)`** — Registers a button or move. Supports method chaining.
-* **`.train(steps=50_000, cores=1, save_every=25_000, resume=False, render_fn=None, render_every=1)`** — Runs a sanity check, trains across 1 or more CPU cores with a progress bar, saves backups to `./checkpoints/`, and saves the final model on completion or `Ctrl + C`.
-* **`.watch(render_fn=None, episodes=None)`** — Runs the trained AI indefinitely (or for `episodes` rounds).
-* **`.act(execute=True)`** — Picks and optionally executes a single move. Ideal for plugging into an existing game loop.
-* **`.check()`** — Runs a 1-step sanity test on your functions without training.
-* **`RLHook.parallel(make_env_fn)`** — Creates a multi-core trainer from a function that returns a fresh `RLHook` instance.
+| You return | Treated as |
+| :--- | :--- |
+| a number, list, or array of ints, floats or bools | numbers |
+| `uint8` array `(H, W, 3)`, `(H, W, 1)`, `(H, W, 4)` or channels first | image |
+| `uint8` array `(H, W)`, at least 36x36 | grayscale image |
+| `uint8` array `(T, H, W, C)` | video: frames stacked together |
+| other 3D arrays, such as `(12, 8, 8)` | grid (boards, feature maps) |
+| a dict or tuple of the above, nested if you like | mixed: each part gets a suitable network |
+
+```python
+RLHook(lambda: {"camera": screen(), "speed": car.speed}, ..., image_size=84, grayscale=True, frame_stack=4)
+```
+
+* `image_size` is `(height, width)` or one number. Smaller is much faster; 84 is typical.
+* `frame_stack=4` shows the last 4 observations, so the AI can see movement.
+* `normalize=True` rescales numbers automatically. Use it when values are much larger than about 10.
+
+When detection isn't enough, say what it is:
+
+```python
+from rlhook import Audio, Grid, Image, Numbers, Video
+
+RLHook(..., observation={
+    "camera": Image(size=84),            # also accepts floats from 0 to 1
+    "speed": Numbers(low=0, high=300),   # rescaled to -1..1
+    "sound": Audio(bins=32),             # a chunk of samples becomes a spectrogram
+})
+```
+
+RLHook works on arrays, not files. Read audio and video files with a library such as `soundfile` or `imageio`, and return the pieces from `obs_fn`.
+
+## Rewards and episodes
+
+`reward_fn` returns a number. To see where points come from, use named parts:
+
+```python
+reward_fn={
+    "progress": lambda: car.gained,
+    "crash": lambda: -5.0 if car.crashed() else 0.0,
+    "smooth": (lambda: -abs(car.steering), 0.1),   # (function, weight)
+}
+```
+
+A function that returns a dict of numbers works too. Totals per part appear in `ai.stats`.
+
+* `rlhook.Shaping(lambda: -distance())` rewards getting closer, without the classic trap of paying the AI to hang around near the goal.
+* `done_fn` is a real ending (win, crash). `time_limit=500` or `truncated_fn` only cuts the episode short. The difference matters: after a cut, the AI still assumes the future had value.
+
+## Training
+
+```python
+stats = ai.train(steps=200_000)
+```
+
+| Option | Does |
+| :--- | :--- |
+| `steps` / `episodes` / `stop_when=lambda ai: ...` | how long to train |
+| `resume=True` | continue from the saved brain |
+| `save_every=25_000` | checkpoints in `./checkpoints` |
+| `cores=8` or `"auto"` | many games in parallel (see below) |
+| `eval_every=20_000` | test regularly and keep the best as `<model_path>_best.zip` |
+| `render_fn`, `render_every` | draw while training; without it training is headless |
+| `save_buffer=True` | also save SAC/TD3/DQN memories, for a smoother resume |
+| `callback`, `tensorboard` | Stable-Baselines3 callbacks and logs |
+
+Ctrl+C stops early and saves. From another thread or a callback, use `ai.pause()`, `ai.unpause()` and `ai.stop()`.
+
+`ai.stats` has rewards, lengths, reward parts, evaluations and algorithm losses, with `mean_reward()`, `to_csv(path)` and `to_json(path)`.
+
+### Many cores
+
+Each worker needs its own game, so put the setup in a function:
+
+```python
+def build():
+    game = MyGame()
+    return RLHook(game.see, game.reset, game.score, game.over).action("Jump", game.jump)
+
+if __name__ == "__main__":        # required on Windows and macOS
+    ai = RLHook.parallel(build)
+    ai.train(steps=1_000_000, cores=8)
+```
+
+## Using a trained AI
+
+```python
+ai.act()                    # one move in your own game loop; returns "Jump" or {"steering": 0.35, ...}
+ai.act(execute=False)       # just ask, run nothing
+ai.begin_episode()          # call at the start of each round if you use frame_stack or memory
+ai.watch(episodes=3, fps=30)
+ai.evaluate(episodes=20)                                   # average score
+ai.evaluate(20, envs={"city": city_ai, "forest": forest_ai})  # on other levels
+ai.save("good.zip"); ai.load("good.zip")
+ai.raw_output()             # probabilities, or mean and spread per control
+```
+
+The brain loads by itself from `model_path` when needed. The file remembers its algorithm. Only load brains from people you trust: like most PyTorch model files, they can contain code.
+
+## Algorithms
+
+`algorithm="auto"` chooses, and training prints the reason. `ai.explain_algorithm()` shows it any time.
+
+| Situation | Choice |
+| :--- | :--- |
+| buttons, choices, toggles | PPO |
+| `legal_fn` is set | maskable PPO |
+| `memory=True` | recurrent PPO |
+| continuous controls, one core, no images | SAC |
+| continuous controls, many cores or images | PPO |
+
+Choose yourself with `algorithm="ppo"`, `"a2c"`, `"dqn"`, `"sac"`, `"td3"`, `"maskable_ppo"` or `"recurrent_ppo"`. DQN needs a single choice per step; SAC and TD3 need continuous controls. A bad match gives an error that says what fits.
+
+```python
+RLHook(..., algorithm="sac", learning_rate=1e-3, algorithm_params={"batch_size": 512, "gamma": 0.98})
+```
+
+The implementations are [Stable-Baselines3](https://stable-baselines3.readthedocs.io) and sb3-contrib, so their parameters apply. For your own, pass a class with the same interface, or `rlhook.register_algorithm("mine", MyAlgorithm, actions=["discrete"])`.
+
+## Neural networks
+
+Numbers use a plain network (MLP), images and grids a CNN, mixed observations both. `memory=True` adds an LSTM.
+
+```python
+RLHook(..., brain_size=(128, 128, 64), activation="tanh")
+RLHook(..., features_extractor=MyExtractor, features_params={"size": 128})  # an SB3 BaseFeaturesExtractor
+RLHook(..., policy_params={"net_arch": {"pi": [64], "vf": [256]}})          # any SB3 policy_kwargs
+```
+
+## Gymnasium and Stable-Baselines3
+
+```python
+ai = RLHook.from_env("CartPole-v1")          # an id, an environment, or a function that makes one
+ai.train(steps=50_000, cores=4)
+```
+
+`Discrete`, `Box`, `MultiDiscrete`, `MultiBinary`, `Dict` and `Tuple` work for observations and actions, nested too. All other settings still apply, including your own `reward_fn`.
+
+It works the other way as well. An `RLHook` **is** a Gymnasium environment:
+
+```python
+from stable_baselines3 import PPO
+PPO("MlpPolicy", ai).learn(10_000)
+```
+
+**From a class:** `RLHook.from_class(MyGame)` uses the methods `observe`, `reset`, `reward`, `done`, and an `actions` list or `controls` dict.
+**From a dict or JSON:** `RLHook.from_config({...}, functions=globals())`.
+
+## Recipe: racing
+
+```python
+def build():
+    car = Car()
+    ai = RLHook(
+        obs_fn=lambda: [car.offset, car.angle, car.speed, *car.road_ahead()],
+        reset_fn=car.restart,             # pick a random track here to train on many
+        reward_fn={
+            "progress": lambda: car.gained,      # negative when driving backwards
+            "crash": lambda: -5.0 if car.crashed() else 0.0,
+            "lap": lambda: 20.0 if car.lap_done() else 0.0,
+        },
+        done_fn=lambda: car.crashed() or car.lap_done(),
+        time_limit=600,
+    )
+    ai.control("steering", -1, 1).control("throttle", 0, 1).control("brake", 0, 1)
+    ai.on_step(car.drive)
+    return ai
+
+if __name__ == "__main__":
+    ai = RLHook.parallel(build)
+    ai.train(steps=300_000, cores="auto")
+```
+
+## Recipe: chess and other two-player games
+
+Three extras: `self_play=True`, `legal_fn`, and functions that take the `player` (0 or 1).
+
+```python
+ai = RLHook(
+    obs_fn=lambda player: planes(board, player),     # from that player's side, e.g. (12, 8, 8)
+    reset_fn=board.reset,
+    reward_fn=lambda player: result(board, player),  # 1 win, -1 loss, 0 otherwise
+    done_fn=board.is_game_over,
+    legal_fn=lambda player: legal_numbers(board),    # moves allowed right now
+    turn_fn=lambda: 0 if board.turn else 1,          # leave out if turns simply alternate
+    self_play=True,
+)
+ai.choice("move", 64 * 64, play)                     # play(number) makes the move
+
+ai.train(steps=1_000_000)
+ai.evaluate(100)                     # against random moves
+ai.evaluate(100, opponent="old.zip") # against another brain
+```
+
+It trains against copies of itself from different moments, plus a random player in a fifth of the games, so surprising moves don't throw it off. If it learns slowly, try `learning_rate=1e-3`. To use an engine instead, pass `opponent=`, a function that returns a move. In your own game against a human, call `ai.act()` when it's the AI's turn.
+
+## Many agents at once
+
+For agents that move simultaneously, such as a grid of racing cars or a robot team:
+
+```python
+from rlhook import MultiAgent
+
+game = MultiAgent(
+    ["red", "blue"],
+    obs_fn=lambda name: cars[name].see(), reset_fn=restart,
+    reward_fn=lambda name: cars[name].score(), done_fn=lambda name: cars[name].out,
+    policies="shared",     # one brain; or "separate"; or {"red": "A", "blue": "B"}
+)
+game.control("steering", -1, 1)
+game.on_step(drive)        # drive({"red": {...}, "blue": {...}})
+game.train(steps=500_000)
+```
+
+Give teammates the same reward to make them cooperate. Separate brains learn in turns while the others hold still.
+
+## Debugging
+
+```python
+ai.check()                      # catches most mistakes in your functions
+print(ai.debug_rewards())       # what each reward part does, and likely problems
+ai.debug_steps(5)               # what it sees, does and earns
+print(ai.summary())             # every setting, including automatic ones
+ai.recommend()                  # suggested steps, cores and more for this game
+ai.inspect_model()              # algorithm, size and layers of the brain
+```
+
+**It isn't learning?** Usually one of: the reward has a loophole (`debug_rewards(policy="trained")` shows it), `obs_fn` leaves out something the AI needs, numbers are huge (`normalize=True`), or it needs more steps.
+
+## Limits
+
+* Self-play is for two players taking turns, and can't be combined with `memory`, `frame_stack` or `action_repeat`.
+* `legal_fn` works with actions, choices and toggles, not continuous controls or `memory`.
+* `MultiAgent` runs in one process and doesn't support `memory` or `action_repeat`.
+* Chess is learnable, but general algorithms like PPO won't get near a real engine, which also searches ahead.
+* The number and size of observations and actions are part of a brain. Change them and you need to train again.
+* Gymnasium's `Text`, `Sequence` and `Graph` spaces aren't supported.
+* SAC, TD3 and DQN don't save their memories unless you use `save_buffer=True`.
+
+## GPU
+
+On Windows, `pip` installs the CPU version of PyTorch. For an NVIDIA GPU:
+
+```bash
+pip uninstall torch -y
+pip install torch --index-url https://download.pytorch.org/whl/cu128
+```
+
+Pick the right command for your system at [pytorch.org](https://pytorch.org/get-started/locally/). `device="auto"` then uses the GPU where it helps: images and large SAC, TD3 and DQN networks. Small PPO networks are faster on the CPU, so they stay there unless you say `device="cuda"`.
+
+## Upgrading from 0.2
+
+Existing code and brains keep working. See the changelog below for the few differences.
+
+## Changelog
+
+### 1.0.0
+
+**New**
+
+* Continuous controls, on/off toggles, choices, combos and no-ops, all usable together
+* SAC, TD3, DQN, A2C, maskable PPO, recurrent PPO and custom algorithms, with automatic selection
+* Images, video, grids, audio and mixed observations; frame stacking and normalization
+* Named reward parts, `Shaping`, `time_limit`, `truncated_fn` and a reward report
+* `from_env`, `from_class` and `from_config`; an RLHook is a valid Gymnasium environment
+* Self-play with legal moves, and `MultiAgent` for simultaneous agents
+* `evaluate`, `save`, `load`, `pause`, `stop`, `stats`, `raw_output` and more inspection tools
+
+**Fixed**
+
+* Training on images crashed every time
+* Calling `train(cores=...)` twice on the same object crashed
+* Games that create their state in `reset_fn` crashed
+* `model_path` ending in `.zip` could not be resumed
+* A program reading the newest brain could see a half-written file
+
+**Changed since 0.2**
+
+* `device="cuda"` is now obeyed for small networks too, where the CPU is usually faster. Use `"auto"`.
+* After `resume=True`, step counts and checkpoint names continue instead of starting at 0.
+* `check()` plays up to 3 random steps through the normal game loop, instead of running the first action once.
+* `uint8` arrays of 36x36 or more are now treated as images. For a brain trained on them with 0.2, add `observation=rlhook.Numbers()`.
+* Mistakes in your functions raise `RLHookError` types instead of `AssertionError`.
