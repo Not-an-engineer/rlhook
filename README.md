@@ -37,7 +37,7 @@ ai.watch(episodes=3, render_fn=lambda: print("Position:", pos))
 
 Every step runs one action, then calls `obs_fn`, `reward_fn` and `done_fn`, in that order.
 
-**Contents:** [Actions](#actions) · [Observations](#observations) · [Rewards](#rewards-and-episodes) · [Training](#training) · [Using a trained AI](#using-a-trained-ai) · [Algorithms](#algorithms) · [Networks](#neural-networks) · [Gymnasium](#gymnasium-and-stable-baselines3) · [Racing](#recipe-racing) · [Chess and self-play](#recipe-chess-and-other-two-player-games) · [Many agents](#many-agents-at-once) · [Debugging](#debugging) · [Limits](#limits) · [GPU](#gpu)
+**Contents:** [Actions](#actions) · [Observations](#observations) · [Rewards](#rewards-and-episodes) · [Training](#training) · [Using a trained AI](#using-a-trained-ai) · [Algorithms](#algorithms) · [Networks](#neural-networks) · [Gymnasium](#gymnasium-and-stable-baselines3) · [Racing](#recipe-racing) · [Chess and self-play](#recipe-chess-and-other-two-player-games) · [Many agents](#many-agents-at-once) · [Watching the network](#watching-the-network) · [Debugging](#debugging) · [Limits](#limits) · [GPU](#gpu)
 
 ## Actions
 
@@ -307,6 +307,30 @@ game.train(steps=500_000)
 
 Give teammates the same reward to make them cooperate. Separate brains learn in turns while the others hold still.
 
+## Watching the network
+
+See the brain think, live, in its own window (`pip install pygame-ce`, or `pip install rlhook[viewer]`):
+
+```python
+ai.train(steps=100_000, show_network=True)   # while it learns
+ai.watch(show_network=True)                  # while it plays
+ai.show_network()                            # a saved brain; it also reacts to ai.act()
+```
+
+* **Dots** are what goes in (left), brain cells (middle) and what the AI does (right). Brighter means more active.
+* **Lines** are the weights, which is what training changes. Thicker means stronger; they light up when used. Green pushes up, orange pushes down.
+* Large layers show their 12 busiest dots. The button in the window switches to **every dot**, as does `show_network="all"`; a number sets how many.
+* Pictures are shown next to the dots the CNN makes of them. With `memory=True` you see the memory too, and with several brains you get them side by side.
+
+Output names come from your actions and controls, and input names from the keys if `obs_fn` returns a dict. For a plain list, name them yourself:
+
+```python
+RLHook(..., input_names=["offset", "angle", "speed"])
+RLHook(..., input_names={"joints": ["shoulder", "elbow"]})   # for lists inside a dict
+```
+
+The window runs as its own program. It costs some speed: about 15 to 25% on a small 2-core machine with a very quick game, and less with more cores or a slower game. It can draw the built-in networks and any `brain_size`, but not custom policies with other layer types.
+
 ## Debugging
 
 ```python
@@ -347,6 +371,11 @@ Pick the right command for your system at [pytorch.org](https://pytorch.org/get-
 Existing code and brains keep working. See the changelog below for the few differences.
 
 ## Changelog
+
+### 1.2.0
+
+* `show_network()`: a window with the live neural network, also as `train(show_network=True)` and `watch(show_network=True)`, for one brain or several side by side
+* `input_names` and `output_names` to label it
 
 ### 1.1.0
 

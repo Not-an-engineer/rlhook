@@ -16,7 +16,7 @@ from gymnasium import spaces
 from stable_baselines3.common.callbacks import BaseCallback, CallbackList
 from stable_baselines3.common.vec_env import DummyVecEnv, SubprocVecEnv, VecMonitor
 
-from . import algorithms, networks, rewards
+from . import algorithms, networks, rewards, viewer
 from .controls import ACTION, ActionGroup, Choice, Control, ControlScheme, GymScheme, Toggle
 from .errors import ActionError, IncompatibleAlgorithmError, ModelMismatchError, ObservationError, RLHookError, RLHookWarning
 from .observations import ObservationPipeline, Size
@@ -98,6 +98,9 @@ class RLHook(gym.Env):
         turn_fn: For self-play: returns whose turn it is, 0 or 1. Default: they alternate.
         opponent: For self-play: a function that picks the opponent's move instead.
         seed: Makes training repeatable (on the same machine and versions).
+        input_names: Names for the numbers in ``obs_fn``, shown by ``show_network``. A list, or
+            ``{key: list}`` when ``obs_fn`` returns a dict.
+        output_names: Names for the network's outputs, if the automatic ones don't fit.
         verbose: 0 for silence, 1 for progress.
     """
 
@@ -143,6 +146,8 @@ class RLHook(gym.Env):
         turn_fn: Optional[Callable[[], int]] = None,
         opponent: Optional[Callable] = None,
         seed: Optional[int] = None,
+        input_names: Any = None,
+        output_names: Optional[Sequence[str]] = None,
         verbose: int = 1,
     ):
         super().__init__()
@@ -211,6 +216,8 @@ class RLHook(gym.Env):
         # self_play="separate": which player this object's brain is, and the object for the other one.
         self._seat = 0
         self._other: Any = None
+        self.input_names, self.output_names = input_names, output_names
+        self._net: Any = None  # a viewer.Feed while the network is being shown
 
     # ------------------------------------------------------------------
     # Other ways to build one
@@ -789,7 +796,10 @@ class RLHook(gym.Env):
                 raw = self._scheme.sample(self.np_random, mask)
             else:
                 reader = self._partner() if self._separate else self  # each brain reads its own player's view
-                raw = self._ask(self._rival, reader._pipe.encode(self._see(seat)), mask, deterministic=False)
+                seen = reader._pipe.encode(self._see(seat))
+                raw = self._ask(self._rival, seen, mask, deterministic=False)
+                if self._separate and self._rival is reader.model:
+                    reader._show(seen, mask)
             values = self._scheme.decode(raw)
         overrides, self._overrides = self._overrides, {}
         self._execute(values)
@@ -1000,6 +1010,7 @@ class RLHook(gym.Env):
         callback: Any = None,
         progress_bar: bool = True,
         tensorboard: Optional[str] = None,
+        show_network: Any = False,
     ) -> TrainingStats:
         """Train, then save the brain. Ctrl+C stops early and still saves.
 
@@ -1020,6 +1031,7 @@ class RLHook(gym.Env):
             save_buffer: Also save SAC/TD3/DQN memories, so resuming continues smoothly.
             callback: Stable-Baselines3 callback(s).
             tensorboard: Folder for TensorBoard logs (needs ``pip install tensorboard``).
+            show_network: Open a window with the live network. See ``show_network()``.
 
         Returns:
             The training statistics, also available as ``ai.stats``.
@@ -1039,6 +1051,8 @@ class RLHook(gym.Env):
             warnings.warn("[rlhook] render_fn is ignored with cores > 1: the games run in other processes.", RLHookWarning, stacklevel=2)
         self.render_fn = None
         self._step_count = 0
+        if show_network:
+            self._open_network(show_network)
         if self._separate:
             if self._seat == 1:
                 raise RLHookError("[rlhook] train both brains together, with ai.train(). ai.second is for looking at player 1's brain.")
@@ -1162,9 +1176,10 @@ class RLHook(gym.Env):
                     hook = HookCallback(side, save_every=save_every or 0, envs=cores, stop_when=stop_when and (lambda _: stop_when(self)),
                                         checkpoint=lambda n, b=side, p=path: b._save_file(os.path.join("./checkpoints/", f"{p}_{n}_steps")))  # fmt: skip
                     extra = [] if callback is None else list(callback) if isinstance(callback, (list, tuple)) else [callback]
+                    shown = [viewer.NetworkCallback(side, self._net)] if self._net is not None else []
                     side.model._last_obs = None  # start with a new game, since the other player used this one
                     side.render_fn, side.render_every = (render_fn if cores == 1 else None), max(1, int(render_every))
-                    side.model.learn(max(1, steps // turns), callback=CallbackList([hook, *extra]), reset_num_timesteps=turn == 0 and not side._resumed)
+                    side.model.learn(max(1, steps // turns), callback=CallbackList([hook, *shown, *extra]), reset_num_timesteps=turn == 0 and not side._resumed)
                     side.render_fn = None
                     if side._stop or hook.stopped:
                         return self.stats
@@ -1238,6 +1253,8 @@ class RLHook(gym.Env):
                 return target
 
             hooks.append(SelfPlayCallback(copy, self_play_every, cores, resuming))
+        if self._net is not None:
+            hooks.append(viewer.NetworkCallback(self, self._net))
         if user is not None:
             hooks += list(user) if isinstance(user, (list, tuple)) else [user]
         return hooks
@@ -1389,7 +1406,47 @@ class RLHook(gym.Env):
 
     def _decide(self, obs: Any, deterministic: bool = True, player: Optional[int] = None) -> Any:
         mask = self._mask_for(self._player if player is None else player) if self.legal_fn else None
-        return self._ask(self.model, obs, mask, deterministic, remember=True)
+        action = self._ask(self.model, obs, mask, deterministic, remember=True)
+        self._show(obs, mask)
+        return action
+
+    # ------------------------------------------------------------------
+    # Showing the network
+    # ------------------------------------------------------------------
+    def show_network(self, dots: Any = 12) -> None:
+        """Open a window that shows the neural network live: dots, connections and names.
+
+        It reacts whenever the AI decides something, through ``act``, ``watch`` or
+        ``train``, and stays open until you close it. Needs ``pip install pygame-ce``.
+
+        ``dots`` is how many dots to show per layer (the busiest ones), or "all" for the
+        whole network. The button in the window switches between the two.
+        """
+        self._need_model()
+        self._open_network(dots)
+        for side in self._both():
+            obs = side._pipe.encode(side._see(side._player))
+            if side.frame_stack > 1:
+                obs = side._peek()
+            side._show(obs)
+        self._net.flush()
+
+    def hide_network(self) -> None:
+        """Close the network window."""
+        if self._net is not None:
+            self._net.close()
+        for side in self._both():
+            side._net = None
+
+    def _open_network(self, dots: Any) -> None:
+        if self._net is None or self._net.closed:
+            self._net = viewer.NetworkWindow(dots)
+        for side in self._both():
+            side._net = self._net
+
+    def _show(self, obs: Any, mask: Any = None) -> None:
+        if self._net is not None:
+            self._net.update(self, obs, mask, memory=self._lstm[0][-1, 0] if self._lstm is not None else None)
 
     def act(self, execute: bool = True, deterministic: bool = True, player: Optional[int] = None) -> Any:
         """Ask the AI for one move, for use inside your own game loop.
@@ -1457,9 +1514,14 @@ class RLHook(gym.Env):
             return {name: float(v) for (name, _), v in zip(self.actions, values)}
         return values
 
-    def watch(self, render_fn: Optional[Callable] = None, episodes: Optional[int] = None, *, fps: Optional[float] = None, deterministic: bool = True) -> None:
-        """Watch the trained AI play. Press Ctrl+C to stop, or set ``episodes=5``."""
+    def watch(self, render_fn: Optional[Callable] = None, episodes: Optional[int] = None, *, fps: Optional[float] = None, deterministic: bool = True, show_network: Any = False) -> None:
+        """Watch the trained AI play. Press Ctrl+C to stop, or set ``episodes=5``.
+
+        ``show_network`` also opens a window with the live network. See ``show_network()``.
+        """
         self._need_model()
+        if show_network:
+            self._open_network(show_network)
         if self.self_play and self.opponent is None and not self._pool:
             self._pool = [self.model]
         if self._separate:

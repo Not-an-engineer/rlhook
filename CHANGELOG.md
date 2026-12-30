@@ -1,5 +1,10 @@
 ## Changelog
 
+### 1.2.0
+
+* `show_network()`: a window with the live neural network, also as `train(show_network=True)` and `watch(show_network=True)`, for one brain or several side by side
+* `input_names` and `output_names` to label it
+
 ### 1.1.0
 
 * `self_play="separate"`: two-player turn-based games with a brain for each player, and `second_brain` for giving player 1 different settings

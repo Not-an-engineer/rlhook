@@ -14,6 +14,7 @@ from . import rewards
 from .core import RLHook
 from .errors import RLHookError
 from .training import EvalResult, HookCallback, TrainingStats, zip_path
+from .viewer import NetworkCallback, NetworkWindow
 
 
 class MultiAgent:
@@ -156,6 +157,8 @@ class MultiAgent:
         mask = self._mask(agent)
         if brain.model is None:
             return brain._scheme.sample(self._rng, mask)
+        if brain._net is not None and agent == self.members(self.policy_of[agent])[0]:  # one agent per brain
+            brain._net.update(brain, obs, mask, panel=self.policy_of[agent], title=str(agent))
         return brain._ask(brain.model, obs, mask, deterministic)
 
     def _play(self, raw: Mapping[str, Any]):
@@ -192,15 +195,18 @@ class MultiAgent:
 
     # -- training -----------------------------------------------------------
     def train(self, steps: int = 100_000, *, rounds: int = 10, resume: bool = False, save_every: Optional[int] = 25_000,
-              callback: Any = None, progress_bar: bool = False) -> Dict[str, TrainingStats]:  # fmt: skip
+              callback: Any = None, progress_bar: bool = False, show_network: Any = False) -> Dict[str, TrainingStats]:  # fmt: skip
         """Train every brain, then save them all.
 
         With several brains they take turns: one learns while the others play without
         learning, ``rounds`` times over. ``steps`` is per brain, counting every agent it
-        controls. Returns ``{policy: statistics}``.
+        controls. Returns ``{policy: statistics}``. ``show_network`` opens a window with the
+        live networks, as in ``RLHook.show_network``.
         """
         if steps < 1 or rounds < 1:
             raise RLHookError("[rlhook] steps and rounds must be above 0.")
+        if show_network:
+            self._open_network(show_network)
         self._build()
         self.reset()
         # Play one random step first, so mistakes in the game's functions show up right away.
@@ -228,8 +234,9 @@ class MultiAgent:
                     hook = HookCallback(brain, save_every=save_every or 0, envs=venvs[name].num_envs,
                                         checkpoint=lambda n, b=brain, p=path: b.save(os.path.join("./checkpoints/", f"{p}_{n}_steps")))  # fmt: skip
                     brain.model._last_obs = None  # the game moved on while others trained
+                    shown = [NetworkCallback(brain, brain._net, name, self.members(name)[0])] if brain._net is not None else []
                     extra = [] if callback is None else list(callback) if isinstance(callback, (list, tuple)) else [callback]
-                    brain.model.learn(max(1, steps // turns), callback=CallbackList([hook, *extra]),
+                    brain.model.learn(max(1, steps // turns), callback=CallbackList([hook, *shown, *extra]),
                                       reset_num_timesteps=turn == 0 and not brain._resumed, progress_bar=progress_bar)  # fmt: skip
                     if any(b._stop for b in self.brains.values()):
                         return self.stats
@@ -238,6 +245,22 @@ class MultiAgent:
         finally:
             self.save()
         return self.stats
+
+    def show_network(self, dots: Any = 12) -> None:
+        """Open a window with every brain's network, side by side. It reacts to ``act``, ``watch`` and ``train``."""
+        self._need_models()
+        self._open_network(dots)
+        for name, brain in self.brains.items():
+            agent = self.members(name)[0]
+            brain._net.update(brain, brain._pipe.encode(self.obs_fn(agent)) if brain.frame_stack == 1 else brain._peek(), panel=name, title=str(agent))
+        brain._net.flush()
+
+    def _open_network(self, dots: Any) -> None:
+        first = next(iter(self.brains.values()))
+        if first._net is None or first._net.closed:
+            first._net = NetworkWindow(dots)
+        for brain in self.brains.values():
+            brain._net = first._net
 
     @property
     def stats(self) -> Dict[str, TrainingStats]:
@@ -293,8 +316,10 @@ class MultiAgent:
             played += 1
             yield dict(self.totals), self.length
 
-    def watch(self, render_fn: Optional[Callable] = None, episodes: Optional[int] = None, *, fps: Optional[float] = None, deterministic: bool = True) -> None:
-        """Watch the trained agents play. Ctrl+C stops."""
+    def watch(self, render_fn: Optional[Callable] = None, episodes: Optional[int] = None, *, fps: Optional[float] = None, deterministic: bool = True, show_network: Any = False) -> None:
+        """Watch the trained agents play. Ctrl+C stops. ``show_network`` opens the network window."""
+        if show_network:
+            self._open_network(show_network)
         try:
             for _ in self._episodes(episodes, deterministic, render_fn, fps):
                 pass

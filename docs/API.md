@@ -2,7 +2,7 @@
 
 Generated from the docstrings by `tools/make_api_docs.py`. The README explains how it fits together.
 
-## `RLHook(obs_fn: Callable, reset_fn: Callable, reward_fn: Union[Callable, Mapping], done_fn: Optional[Callable] = None, device: str = auto, brain_size: Sequence[int] = (256, 256), learning_rate: Any = 0.0003, model_path: str = rlhook_brain, _make_fn: Optional[Callable] = None, *, algorithm: Any = auto, algorithm_params: Optional[Dict[str, Any]] = None, observation: Any = None, image_size: Size = None, grayscale: bool = False, frame_stack: int = 1, normalize: bool = False, policy: Any = auto, policy_params: Optional[Dict[str, Any]] = None, activation: Any = None, features_extractor: Any = None, features_params: Optional[Dict[str, Any]] = None, memory: bool = False, legal_fn: Optional[Callable] = None, truncated_fn: Optional[Callable] = None, time_limit: Optional[int] = None, action_repeat: int = 1, self_play: Union[bool, str] = False, second_brain: Optional[Dict[str, Any]] = None, turn_fn: Optional[Callable[[], int]] = None, opponent: Optional[Callable] = None, seed: Optional[int] = None, verbose: int = 1)`
+## `RLHook(obs_fn: Callable, reset_fn: Callable, reward_fn: Union[Callable, Mapping], done_fn: Optional[Callable] = None, device: str = auto, brain_size: Sequence[int] = (256, 256), learning_rate: Any = 0.0003, model_path: str = rlhook_brain, _make_fn: Optional[Callable] = None, *, algorithm: Any = auto, algorithm_params: Optional[Dict[str, Any]] = None, observation: Any = None, image_size: Size = None, grayscale: bool = False, frame_stack: int = 1, normalize: bool = False, policy: Any = auto, policy_params: Optional[Dict[str, Any]] = None, activation: Any = None, features_extractor: Any = None, features_params: Optional[Dict[str, Any]] = None, memory: bool = False, legal_fn: Optional[Callable] = None, truncated_fn: Optional[Callable] = None, time_limit: Optional[int] = None, action_repeat: int = 1, self_play: Union[bool, str] = False, second_brain: Optional[Dict[str, Any]] = None, turn_fn: Optional[Callable[[], int]] = None, opponent: Optional[Callable] = None, seed: Optional[int] = None, input_names: Any = None, output_names: Optional[Sequence[str]] = None, verbose: int = 1)`
 
 ```text
 Connects any Python game or simulation to reinforcement learning.
@@ -54,6 +54,9 @@ Args:
     turn_fn: For self-play: returns whose turn it is, 0 or 1. Default: they alternate.
     opponent: For self-play: a function that picks the opponent's move instead.
     seed: Makes training repeatable (on the same machine and versions).
+    input_names: Names for the numbers in ``obs_fn``, shown by ``show_network``. A list, or
+        ``{key: list}`` when ``obs_fn`` returns a dict.
+    output_names: Names for the network's outputs, if the automatic ones don't fit.
     verbose: 0 for silence, 1 for progress.
 ```
 
@@ -284,7 +287,7 @@ Suggested settings for this game, with the reasons. Rough rules of thumb, not a 
 Which algorithm will be used, and why.
 ```
 
-### `train(steps: Optional[int] = None, cores: Union[int, str] = 1, save_every: Optional[int] = 25000, resume: bool = False, render_fn: Optional[Callable] = None, render_every: int = 1, *, episodes: Optional[int] = None, stop_when: "Optional[Callable[[RLHook], bool]]" = None, eval_every: Optional[int] = None, eval_episodes: int = 5, eval_env: "Optional[RLHook]" = None, self_play_every: int = 10000, rounds: int = 10, save_buffer: bool = False, callback: Any = None, progress_bar: bool = True, tensorboard: Optional[str] = None) -> TrainingStats`
+### `train(steps: Optional[int] = None, cores: Union[int, str] = 1, save_every: Optional[int] = 25000, resume: bool = False, render_fn: Optional[Callable] = None, render_every: int = 1, *, episodes: Optional[int] = None, stop_when: "Optional[Callable[[RLHook], bool]]" = None, eval_every: Optional[int] = None, eval_episodes: int = 5, eval_env: "Optional[RLHook]" = None, self_play_every: int = 10000, rounds: int = 10, save_buffer: bool = False, callback: Any = None, progress_bar: bool = True, tensorboard: Optional[str] = None, show_network: Any = False) -> TrainingStats`
 
 ```text
 Train, then save the brain. Ctrl+C stops early and still saves.
@@ -306,6 +309,7 @@ Args:
     save_buffer: Also save SAC/TD3/DQN memories, so resuming continues smoothly.
     callback: Stable-Baselines3 callback(s).
     tensorboard: Folder for TensorBoard logs (needs ``pip install tensorboard``).
+    show_network: Open a window with the live network. See ``show_network()``.
 
 Returns:
     The training statistics, also available as ``ai.stats``.
@@ -345,6 +349,24 @@ Load a brain (from ``model_path`` by default), or both with ``self_play="separat
 Only load files you trust.
 ```
 
+### `show_network(dots: Any = 12) -> None`
+
+```text
+Open a window that shows the neural network live: dots, connections and names.
+
+It reacts whenever the AI decides something, through ``act``, ``watch`` or
+``train``, and stays open until you close it. Needs ``pip install pygame-ce``.
+
+``dots`` is how many dots to show per layer (the busiest ones), or "all" for the
+whole network. The button in the window switches between the two.
+```
+
+### `hide_network() -> None`
+
+```text
+Close the network window.
+```
+
 ### `act(execute: bool = True, deterministic: bool = True, player: Optional[int] = None) -> Any`
 
 ```text
@@ -365,10 +387,12 @@ Depending on the algorithm: probabilities per option, mean and spread per
 control, or a predicted score per action, plus the expected future reward.
 ```
 
-### `watch(render_fn: Optional[Callable] = None, episodes: Optional[int] = None, *, fps: Optional[float] = None, deterministic: bool = True) -> None`
+### `watch(render_fn: Optional[Callable] = None, episodes: Optional[int] = None, *, fps: Optional[float] = None, deterministic: bool = True, show_network: Any = False) -> None`
 
 ```text
 Watch the trained AI play. Press Ctrl+C to stop, or set ``episodes=5``.
+
+``show_network`` also opens a window with the live network. See ``show_network()``.
 ```
 
 ### `evaluate(episodes: int = 10, deterministic: bool = True, envs: "Optional[Mapping[str, RLHook]]" = None, opponent: Any = None, max_steps: Optional[int] = None) -> Union[EvalResult, Dict[str, EvalResult]]`
@@ -456,14 +480,21 @@ Call ``fn({agent: action})`` once per step with every active agent's action.
 Start an episode. Returns ``{agent: observation}``.
 ```
 
-### `train(steps: int = 100000, *, rounds: int = 10, resume: bool = False, save_every: Optional[int] = 25000, callback: Any = None, progress_bar: bool = False) -> Dict[str, TrainingStats]`
+### `train(steps: int = 100000, *, rounds: int = 10, resume: bool = False, save_every: Optional[int] = 25000, callback: Any = None, progress_bar: bool = False, show_network: Any = False) -> Dict[str, TrainingStats]`
 
 ```text
 Train every brain, then save them all.
 
 With several brains they take turns: one learns while the others play without
 learning, ``rounds`` times over. ``steps`` is per brain, counting every agent it
-controls. Returns ``{policy: statistics}``.
+controls. Returns ``{policy: statistics}``. ``show_network`` opens a window with the
+live networks, as in ``RLHook.show_network``.
+```
+
+### `show_network(dots: Any = 12) -> None`
+
+```text
+Open a window with every brain's network, side by side. It reacts to ``act``, ``watch`` and ``train``.
 ```
 
 ### `stats (property)`
@@ -496,10 +527,10 @@ Load every brain.
 One decision per agent for the current state, without running anything.
 ```
 
-### `watch(render_fn: Optional[Callable] = None, episodes: Optional[int] = None, *, fps: Optional[float] = None, deterministic: bool = True) -> None`
+### `watch(render_fn: Optional[Callable] = None, episodes: Optional[int] = None, *, fps: Optional[float] = None, deterministic: bool = True, show_network: Any = False) -> None`
 
 ```text
-Watch the trained agents play. Ctrl+C stops.
+Watch the trained agents play. Ctrl+C stops. ``show_network`` opens the network window.
 ```
 
 ### `evaluate(episodes: int = 10, deterministic: bool = True) -> Dict[str, EvalResult]`
@@ -639,7 +670,7 @@ A 2D/3D array with spatial meaning that is not a picture, e.g. a board.
 A chunk of samples, (N,) or (N, channels), turned into a spectrogram.
 ```
 
-## `register_algorithm(name: str, cls: type, actions: Iterable[str] = frozenset({multi, continuous, discrete}), off_policy: Optional[bool] = None) -> None`
+## `register_algorithm(name: str, cls: type, actions: Iterable[str] = frozenset({discrete, continuous, multi}), off_policy: Optional[bool] = None) -> None`
 
 ```text
 Make a custom algorithm available as ``RLHook(algorithm=name)``.
