@@ -8,7 +8,7 @@ README = open(os.path.join(os.path.dirname(__file__), "..", "README.md"), encodi
 
 
 def test_every_public_member_is_documented():
-    for cls in (rlhook.RLHook, rlhook.MultiAgent, rlhook.TrainingStats, rlhook.EvalResult):
+    for cls in (rlhook.RLHook, rlhook.MultiAgent, rlhook.TrainingStats, rlhook.EvalResult, rlhook.TrainingRun, rlhook.RunStats, rlhook.TuneResult):
         for name, member in vars(cls).items():
             fn = getattr(member, "__func__", member)
             if not name.startswith("_") and (inspect.isfunction(fn) or isinstance(fn, property)) and name not in (

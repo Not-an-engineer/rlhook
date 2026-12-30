@@ -106,6 +106,20 @@ def test_multicore():
     assert ai.second.model.num_timesteps == 384
 
 
+def test_eval_every_keeps_the_best_pair():
+    ai = RLHook.parallel(make, model_path="duo", learning_rate=1e-3)
+    ai.train(steps=2000, rounds=3, eval_every=250, eval_episodes=20)
+    for side in (ai, ai.second):
+        scores = [e["mean_reward"] for e in side.stats.evaluations]
+        assert len(scores) >= 5 and max(scores) >= scores[0]
+    best = two(model_path="duo").load("duo_best")  # both brains, in one go
+    top = max(e["mean_reward"] for e in ai.stats.evaluations)
+    assert best.evaluate(200)[0].mean_reward > top - 0.5
+    ai = two()
+    ai.train(steps=256, rounds=1, eval_every=64, eval_env=two())
+    assert os.path.exists("rlhook_brain_best_player1.zip")
+
+
 def test_stop_ends_both():
     ai = two()
     ai.train(steps=10_000, stop_when=lambda h: h.stats.total_steps >= 50)
@@ -136,7 +150,7 @@ def test_errors():
         two(opponent=lambda: 1).check()
     with pytest.raises(RLHookError, match="only one brain"):
         _ = nim().second
-    with pytest.raises(RLHookError, match="eval_every"):
+    with pytest.raises(RLHookError, match="second copy"):
         two().train(steps=1, eval_every=5)
     with pytest.raises(RLHookError, match="train both"):
         two().second.train(steps=1)

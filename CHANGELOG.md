@@ -1,5 +1,25 @@
 ## Changelog
 
+### 1.3.0
+
+**New**
+
+* `ai.start_training()` trains in the background while your game stays open, and `ai.refresh()` picks up the newest brain. If the game closes or crashes, training saves and ends by itself.
+* `ai.export("my_brain")` writes a brain that plays with only NumPy installed
+* `train(resume="grow")` keeps a trained brain when you add inputs or actions to the game
+* `ai.tune(minutes=20)` tries settings on your game and keeps the best
+* `eval_every` works with `self_play="separate"`
+* `MultiAgent` has `check()`, `summary()`, `debug_rewards()`, `pause()`, `unpause()` and, with `MultiAgent.parallel(...)`, `train(cores=...)`
+* `raw_output()["controls"]` gives every control by name, in its own units. The other keys are as before.
+
+**Fixed**
+
+* `act()` ignored `action_repeat` and `every=`, so the AI played a different game from the one it learned. Call it once per game step; it holds each decision as long as in training.
+* `resume=True` ignored a new `learning_rate`, which is now applied. A different `brain_size` or `algorithm` was ignored too, and is now a clear error. Settings you leave out still continue as saved.
+* `raw_output()` could look from the wrong side in self-play. It now uses the player whose turn it is, or `raw_output(player=...)`. The network window opens on the right side too.
+* `MultiAgent` lost named reward parts in `stats` and `evaluate()`
+* `stop()` was lost if it came just before training started, and one that came during setup replaced the saved brain with an untrained one. Now training doesn't start and the brain stays as it was.
+
 ### 1.2.0
 
 * `show_network()`: a window with the live neural network, also as `train(show_network=True)` and `watch(show_network=True)`, for one brain or several side by side

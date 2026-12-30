@@ -2,7 +2,7 @@
 
 Generated from the docstrings by `tools/make_api_docs.py`. The README explains how it fits together.
 
-## `RLHook(obs_fn: Callable, reset_fn: Callable, reward_fn: Union[Callable, Mapping], done_fn: Optional[Callable] = None, device: str = auto, brain_size: Sequence[int] = (256, 256), learning_rate: Any = 0.0003, model_path: str = rlhook_brain, _make_fn: Optional[Callable] = None, *, algorithm: Any = auto, algorithm_params: Optional[Dict[str, Any]] = None, observation: Any = None, image_size: Size = None, grayscale: bool = False, frame_stack: int = 1, normalize: bool = False, policy: Any = auto, policy_params: Optional[Dict[str, Any]] = None, activation: Any = None, features_extractor: Any = None, features_params: Optional[Dict[str, Any]] = None, memory: bool = False, legal_fn: Optional[Callable] = None, truncated_fn: Optional[Callable] = None, time_limit: Optional[int] = None, action_repeat: int = 1, self_play: Union[bool, str] = False, second_brain: Optional[Dict[str, Any]] = None, turn_fn: Optional[Callable[[], int]] = None, opponent: Optional[Callable] = None, seed: Optional[int] = None, input_names: Any = None, output_names: Optional[Sequence[str]] = None, verbose: int = 1)`
+## `RLHook(obs_fn: Callable, reset_fn: Callable, reward_fn: Union[Callable, Mapping], done_fn: Optional[Callable] = None, device: str = auto, brain_size: Optional[Sequence[int]] = None, learning_rate: Any = None, model_path: str = rlhook_brain, _make_fn: Optional[Callable] = None, *, algorithm: Any = auto, algorithm_params: Optional[Dict[str, Any]] = None, observation: Any = None, image_size: Size = None, grayscale: bool = False, frame_stack: int = 1, normalize: bool = False, policy: Any = auto, policy_params: Optional[Dict[str, Any]] = None, activation: Any = None, features_extractor: Any = None, features_params: Optional[Dict[str, Any]] = None, memory: bool = False, legal_fn: Optional[Callable] = None, truncated_fn: Optional[Callable] = None, time_limit: Optional[int] = None, action_repeat: int = 1, self_play: Union[bool, str] = False, second_brain: Optional[Dict[str, Any]] = None, turn_fn: Optional[Callable[[], int]] = None, opponent: Optional[Callable] = None, seed: Optional[int] = None, input_names: Any = None, output_names: Optional[Sequence[str]] = None, verbose: int = 1)`
 
 ```text
 Connects any Python game or simulation to reinforcement learning.
@@ -24,8 +24,8 @@ Args:
         ``{name: fn}`` / ``{name: (fn, weight)}``.
     done_fn: Returns True when the episode is over.
     device: "auto", "cpu" or "cuda". Auto uses the GPU only where it helps.
-    brain_size: Neurons in each hidden layer.
-    learning_rate: How fast the AI learns.
+    brain_size: Neurons in each hidden layer. Default: (256, 256).
+    learning_rate: How fast the AI learns. Default: 0.0003.
     model_path: Where the brain is saved, without ``.zip``.
     algorithm: "auto", a name such as "ppo" or "sac", or a class with the
         Stable-Baselines3 interface.
@@ -204,7 +204,7 @@ Start an episode. Returns ``(observation, info)``.
 ```text
 Tell the AI a new episode started, when you run your own loop with ``act``.
 
-Clears stacked frames, memory, held controls and reward totals.
+Clears stacked frames, memory, held decisions and controls, and reward totals.
 ```
 
 ### `step(action: Any)`
@@ -287,7 +287,7 @@ Suggested settings for this game, with the reasons. Rough rules of thumb, not a 
 Which algorithm will be used, and why.
 ```
 
-### `train(steps: Optional[int] = None, cores: Union[int, str] = 1, save_every: Optional[int] = 25000, resume: bool = False, render_fn: Optional[Callable] = None, render_every: int = 1, *, episodes: Optional[int] = None, stop_when: "Optional[Callable[[RLHook], bool]]" = None, eval_every: Optional[int] = None, eval_episodes: int = 5, eval_env: "Optional[RLHook]" = None, self_play_every: int = 10000, rounds: int = 10, save_buffer: bool = False, callback: Any = None, progress_bar: bool = True, tensorboard: Optional[str] = None, show_network: Any = False) -> TrainingStats`
+### `train(steps: Optional[int] = None, cores: Union[int, str] = 1, save_every: Optional[int] = 25000, resume: Union[bool, str] = False, render_fn: Optional[Callable] = None, render_every: int = 1, *, episodes: Optional[int] = None, stop_when: "Optional[Callable[[RLHook], bool]]" = None, eval_every: Optional[int] = None, eval_episodes: int = 5, eval_env: "Optional[RLHook]" = None, self_play_every: int = 10000, rounds: int = 10, save_buffer: bool = False, callback: Any = None, progress_bar: bool = True, tensorboard: Optional[str] = None, show_network: Any = False) -> TrainingStats`
 
 ```text
 Train, then save the brain. Ctrl+C stops early and still saves.
@@ -297,11 +297,16 @@ Args:
     cores: Worker processes, or "auto". Above 1 needs ``RLHook.parallel`` (or
         ``from_env``/``from_class`` with an id, function or class).
     save_every: Steps between checkpoints in ``./checkpoints``. None turns them off.
-    resume: Continue from the saved brain, if there is one.
+    resume: Continue from the saved brain, if there is one. A new ``learning_rate`` is
+        applied; asking for a different ``brain_size`` or ``algorithm`` is an error.
+        ``"grow"`` also accepts a brain from before you added inputs or actions. New
+        inputs go at the end of the list (or anywhere, with ``input_names`` or a dict).
     render_fn, render_every: Draw the game while training (cores=1 only).
     episodes: Stop after this many episodes instead.
     stop_when: Checked every step with this RLHook; return True to stop.
-    eval_every: Test the AI this often, and keep the best as ``<model_path>_best``.
+    eval_every: Test the AI this often, and keep the best as ``<model_path>_best``. With
+        ``self_play="separate"``, each brain is tested against random moves, and
+        ``ai.load("<model_path>_best")`` loads the best pair.
     eval_env: A separate RLHook to test on. Made automatically when possible.
     self_play_every: Steps between new self-play opponents.
     rounds: With ``self_play="separate"``: how often the two brains take turns learning.
@@ -313,6 +318,61 @@ Args:
 
 Returns:
     The training statistics, also available as ``ai.stats``.
+```
+
+### `tune(minutes: float = 20, *, cores: Union[int, str] = 1, tries: int = 12) -> "tuning.TuneResult"`
+
+```text
+Try different settings on your game for a while, and use the best ones from now on.
+
+Many settings get a short training each, the better half gets a longer one, and so
+on. Your current settings are always among them, and stay unless something clearly
+beats them. ``print()`` the result to see the table and the code to keep the winner::
+
+    print(ai.tune(minutes=20))
+    ai.train(steps=500_000)      # uses what tune() found
+
+Your saved brain isn't touched; the best one from tuning is ``<model_path>_tuned.zip``.
+Settings you gave yourself, such as ``learning_rate``, are left alone.
+```
+
+### `start_training(steps: Optional[int] = None, cores: Union[int, str] = auto, resume: Any = True, *, save_seconds: float = 10.0, **options: Any) -> "background.TrainingRun"`
+
+```text
+Train in the background while your game stays open. Returns right away.
+
+Call ``ai.refresh()`` in the game loop to pick up the newest brain::
+
+    def make_game():
+        game = Game()                  # no window in here
+        return RLHook(game.see, game.reset, game.reward, game.over).action(...)
+
+    if __name__ == "__main__":
+        ai = RLHook.parallel(make_game)
+        run = ai.start_training()
+        while playing:
+            ai.refresh()
+            ai.act()
+            draw(run.stats)
+        run.stop()
+
+If the game closes or crashes, training saves the brain and ends by itself.
+
+Args:
+    steps: Stop after this many decisions. Default: train until ``run.stop()``.
+    cores: Games to run at once. "auto" leaves one core for your game.
+    resume: Continue from the saved brain and its statistics, if there is one. Can be "grow".
+    save_seconds: Time between saves, and so how fresh ``refresh()`` can be.
+    options: Any other option of ``train()``, such as ``eval_every``.
+```
+
+### `refresh(wait: bool = False) -> bool`
+
+```text
+Use the newest saved brain. Cheap enough to call every frame.
+
+A new brain is loaded on the side, so the game doesn't stutter, and is used from the
+first call after that. Returns True when that happens. ``wait=True`` waits for it.
 ```
 
 ### `pause() -> None`
@@ -331,6 +391,9 @@ Continue after ``pause()``.
 
 ```text
 Stop training after the current step and save. Safe to call from another thread.
+
+If training is only just about to start (within 5 seconds), it doesn't start, and
+the saved brain stays as it was.
 ```
 
 ### `save(path: Optional[Any] = None) -> str`
@@ -339,6 +402,23 @@ Stop training after the current step and save. Safe to call from another thread.
 Save the brain (to ``model_path`` by default). Returns the file name.
 
 With ``self_play="separate"`` this saves both, as ``<path>_player0.zip`` and ``<path>_player1.zip``.
+```
+
+### `export(path: Any) -> List[str]`
+
+```text
+Write the brain so it can play without PyTorch or RLHook, using only NumPy.
+
+``ai.export("neon_brain")`` writes ``neon_brain.npz`` (the numbers) and
+``neon_brain.py`` (the player). Ship both with your game::
+
+    from neon_brain import Brain
+
+    brain = Brain()
+    move = brain.act(obs)    # the same as ai.act(execute=False)
+
+Works for PPO, A2C, DQN, SAC and TD3 brains without ``memory``. With
+``self_play="separate"`` it writes one of each for both players. Returns the file names.
 ```
 
 ### `load(path: Optional[Any] = None) -> "RLHook"`
@@ -372,19 +452,28 @@ Close the network window.
 ```text
 Ask the AI for one move, for use inside your own game loop.
 
+Call it once per game step. With ``action_repeat`` or ``every=``, the AI only makes
+a new decision as often as it did in training, and repeats the last one in between.
+Call ``begin_episode()`` when a new round starts, so it doesn't carry one over.
+
 Returns the action's name if you only used ``action``. Otherwise returns a dict
 with every control, such as ``{"steering": 0.35, "brake": 0.0}``. With
 ``execute=False`` nothing is run, so you can apply the move yourself.
 ``player`` is only for self-play games (default: whoever's turn it is).
 ```
 
-### `raw_output() -> Dict[str, Any]`
+### `raw_output(player: Optional[int] = None) -> Dict[str, Any]`
 
 ```text
 What the network says about the current state, before a move is picked.
 
 Depending on the algorithm: probabilities per option, mean and spread per
 control, or a predicted score per action, plus the expected future reward.
+
+``"controls"`` has the same by name: ``{option: probability}`` for actions, choices
+and toggles (a score with DQN), and ``{"mean": ..., "spread": ...}`` in its own units
+for a continuous control. ``player`` is only for self-play games (default: whoever's
+turn it is).
 ```
 
 ### `watch(render_fn: Optional[Callable] = None, episodes: Optional[int] = None, *, fps: Optional[float] = None, deterministic: bool = True, show_network: Any = False) -> None`
@@ -438,6 +527,12 @@ Args:
     settings: Any other ``RLHook`` setting, used for every brain.
 ```
 
+### `parallel(make_game: "Callable[[], MultiAgent]") -> "MultiAgent"`
+
+```text
+Use a function that builds the game, so that ``train(cores=...)`` can run several at once.
+```
+
 ### `members(policy: str) -> List[str]`
 
 ```text
@@ -480,7 +575,39 @@ Call ``fn({agent: action})`` once per step with every active agent's action.
 Start an episode. Returns ``{agent: observation}``.
 ```
 
-### `train(steps: int = 100000, *, rounds: int = 10, resume: bool = False, save_every: Optional[int] = 25000, callback: Any = None, progress_bar: bool = False, show_network: Any = False) -> Dict[str, TrainingStats]`
+### `check() -> None`
+
+```text
+Play a few random steps to catch mistakes in your functions before training.
+```
+
+### `summary() -> str`
+
+```text
+Every brain, the agents it controls and its settings, as readable text.
+```
+
+### `debug_rewards(episodes: int = 10, policy: str = random, max_steps: int = 2000) -> Dict[str, rewards.RewardReport]`
+
+```text
+Play test episodes and report what each agent's reward does. ``print()`` one of them.
+
+``policy`` is "random", or "trained" to use the current brains.
+```
+
+### `pause() -> None`
+
+```text
+Pause training from another thread or a callback, until ``unpause()``.
+```
+
+### `unpause() -> None`
+
+```text
+Continue after ``pause()``.
+```
+
+### `train(steps: int = 100000, *, rounds: int = 10, resume: Union[bool, str] = False, save_every: Optional[int] = 25000, callback: Any = None, progress_bar: bool = False, show_network: Any = False, cores: Union[int, str] = 1) -> Dict[str, TrainingStats]`
 
 ```text
 Train every brain, then save them all.
@@ -488,7 +615,8 @@ Train every brain, then save them all.
 With several brains they take turns: one learns while the others play without
 learning, ``rounds`` times over. ``steps`` is per brain, counting every agent it
 controls. Returns ``{policy: statistics}``. ``show_network`` opens a window with the
-live networks, as in ``RLHook.show_network``.
+live networks, as in ``RLHook.show_network``. ``cores`` above 1 (or "auto") plays
+several games at once; that needs ``MultiAgent.parallel(make_game)``.
 ```
 
 ### `show_network(dots: Any = 12) -> None`
@@ -506,7 +634,7 @@ Training statistics of every brain.
 ### `stop() -> None`
 
 ```text
-Stop training after the current step and save.
+Stop training after the current step and save, or keep one that is just about to start from starting.
 ```
 
 ### `save() -> List[str]`
@@ -585,6 +713,92 @@ Write one row per episode, including reward components.
 
 ```text
 Write everything, including evaluations and algorithm losses.
+```
+
+## `TrainingRun(ai: Any, steps: Optional[int], cores: Any, resume: Any, save_seconds: float, options: Dict[str, Any])`
+
+```text
+A training going on in the background. Made by ``ai.start_training()``.
+```
+
+### `running (property)`
+
+```text
+True until the training process has saved and closed.
+```
+
+### `stats (property)`
+
+```text
+Live progress: ``print(run.stats)``, ``run.stats.mean_reward()``, ``run.stats.history``...
+```
+
+### `pause() -> None`
+
+```text
+Pause training, for example while the game needs the whole computer.
+```
+
+### `unpause() -> None`
+
+```text
+Continue after ``pause()``.
+```
+
+### `wait(timeout: Optional[float] = None) -> bool`
+
+```text
+Wait until training ends by itself. Returns False if it's still going after ``timeout`` seconds.
+```
+
+### `stop(wait: bool = True, timeout: float = 60.0) -> RunStats`
+
+```text
+Save the brain, end training, and load that brain into the AI. Returns the final stats.
+
+With ``wait=False`` it returns right away, and ``running`` turns False once it's saved.
+```
+
+## `RunStats() -> None`
+
+```text
+Progress of a background training, across every session of this brain.
+```
+
+### `episodes (property)`
+
+```text
+Episodes finished, including earlier sessions.
+```
+
+### `best_reward (property)`
+
+```text
+
+```
+
+### `mean_reward(last: int = 100) -> float`
+
+```text
+Average episode reward over about the ``last`` episodes.
+```
+
+### `mean_length(last: int = 100) -> float`
+
+```text
+Average episode length over about the ``last`` episodes.
+```
+
+## `TuneResult(trials: List[Trial], best: Trial, seconds: float)`
+
+```text
+What ``ai.tune()`` found. ``print()`` it.
+```
+
+### `code() -> str`
+
+```text
+The winning settings as arguments for ``RLHook(...)``.
 ```
 
 ## `EvalResult(rewards: List[float], lengths: List[int], components: Dict[str, float] = <factory>) -> None`
@@ -670,7 +884,7 @@ A 2D/3D array with spatial meaning that is not a picture, e.g. a board.
 A chunk of samples, (N,) or (N, channels), turned into a spectrogram.
 ```
 
-## `register_algorithm(name: str, cls: type, actions: Iterable[str] = frozenset({discrete, continuous, multi}), off_policy: Optional[bool] = None) -> None`
+## `register_algorithm(name: str, cls: type, actions: Iterable[str] = frozenset({continuous, discrete, multi}), off_policy: Optional[bool] = None) -> None`
 
 ```text
 Make a custom algorithm available as ``RLHook(algorithm=name)``.

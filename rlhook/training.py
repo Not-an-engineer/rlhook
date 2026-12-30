@@ -27,6 +27,11 @@ def zip_path(path: Any) -> str:
     return path if path.endswith(".zip") else f"{path}.zip"
 
 
+def checkpoint_path(path: str, step: int) -> str:
+    """Checkpoints go to ./checkpoints, also when the brain itself has a full path."""
+    return os.path.join("./checkpoints/", f"{os.path.basename(path) if os.path.isabs(path) else path}_{step}_steps")
+
+
 def save_model(model: Any, path: Any, meta: Dict[str, Any]) -> str:
     """Save atomically, so a program reading the newest brain never sees half a file."""
     path = zip_path(path)
@@ -172,7 +177,7 @@ class HookCallback(BaseCallback):
     """Records stats, saves checkpoints and handles stop, pause and evaluation."""
 
     def __init__(self, hook, *, save_every=0, checkpoint=None, episodes=None, stop_when=None,
-                 eval_every=None, evaluate=None, on_best=None, envs=1):  # fmt: skip
+                 eval_every=None, evaluate=None, on_best=None, envs=1, ties=False):  # fmt: skip
         super().__init__()
         self.hook, self.stats = hook, hook.stats
         self.save_freq = max(1, save_every // envs) if save_every else 0
@@ -180,6 +185,7 @@ class HookCallback(BaseCallback):
         self.eval_freq = max(1, eval_every // envs) if eval_every else 0
         self.evaluate, self.on_best = evaluate, on_best
         self.best = -np.inf
+        self.ties = ties  # is an equally good, newer brain better?
         self._norm_batch: Any = None
         self._warned = False
         self.stopped = False  # True if training ended early on request
@@ -228,7 +234,7 @@ class HookCallback(BaseCallback):
             result = self.evaluate()
             self.stats.evaluations.append({"step": self.num_timesteps, "mean_reward": result.mean_reward, "mean_length": result.mean_length})
             self.hook._say(f"Evaluation at {self.num_timesteps} steps: {result}")
-            if result.mean_reward > self.best:
+            if result.mean_reward > self.best or (self.ties and result.mean_reward == self.best):
                 self.best = result.mean_reward
                 self.on_best()
         while self.hook._paused and not self.hook._stop:

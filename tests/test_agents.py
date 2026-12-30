@@ -121,3 +121,108 @@ def test_random_opponents_only_while_training():
     ai.evaluate(3, opponent="rlhook_brain")
     ai.watch(episodes=2)
     assert len(seen) >= 5 and None not in seen and ai._random_games == 1.0
+
+
+# ------------------------------------------------------------------ 1.3.0
+def tag(legal=False, **kw):
+    """A cat chases a mouse on a line of 9 squares."""
+    s = {"cat": 0, "mouse": 8, "time": 0}
+
+    def move(who, d):
+        s[who] = min(8, max(0, s[who] + d))
+
+    game = MultiAgent(
+        ["cat", "mouse"], lambda a: [s["cat"] / 8, s["mouse"] / 8], lambda: s.update(cat=int(np.random.randint(4)), mouse=8),
+        lambda a: {"caught": (1.0 if a == "cat" else -1.0) * (s["cat"] == s["mouse"]), "time": -0.01 if a == "cat" else 0.01},
+        lambda: s["cat"] == s["mouse"], policies="separate", time_limit=20, verbose=0,
+        legal_fn=(lambda a: ["left", "right"] if 0 < s[a] < 8 else ["right"] if s[a] == 0 else ["left"]) if legal else None,
+        algorithm_params=SMALL, **kw,
+    )  # fmt: skip
+    return game.action("left", lambda a: move(a, -1)).action("right", lambda a: move(a, 1))
+
+
+def tag_legal():
+    return tag(True)
+
+
+def crashing():
+    game = tag()
+    game.reset_fn = lambda: 1 / 0
+    return game
+
+
+def test_check_summary_and_debug_rewards(capsys):
+    game = tag()
+    game.brains["cat"].verbose = 1
+    game.check()
+    assert "Sanity check passed for 'cat'" in capsys.readouterr().out
+    text = game.summary()
+    assert "2 brains" in text and "Brain 'mouse' controls mouse" in text and "algorithm: ppo" in text and "pick 1 of 2" in text
+    report = game.debug_rewards(episodes=8)
+    assert set(report) == {"cat", "mouse"} and set(report["cat"].components) == {"caught", "time"}
+    assert len(report["cat"].rewards) == 8 and "time" in str(report["cat"])
+    assert sum(map(sum, report["cat"].rewards)) == pytest.approx(sum(sum(v) for v in report["cat"].components.values()))
+    game.train(steps=128)
+    assert game.debug_rewards(2, policy="trained")["mouse"].policy == "trained"
+    game.done_fn = lambda: "yes"
+    with pytest.raises(RLHookError, match="True or False"):
+        game.check()
+
+
+@pytest.mark.parametrize("make", [tag, tag_legal])
+def test_team_on_several_cores(make):
+    game = MultiAgent.parallel(make)
+    stats = game.train(steps=1024, rounds=2, cores=2)
+    for name in ("cat", "mouse"):
+        assert game.brains[name].model.num_timesteps == 1024 and stats[name].episodes > 5
+        assert set(stats[name].components[0]) == {"caught", "time"}
+    game.train(steps=256, cores=2, resume=True, rounds=1)
+    assert game.brains["cat"].model.num_timesteps == 1280
+    game.evaluate(3)
+
+
+def test_team_shared_brain_on_cores_learns_the_same_way():
+    game = MultiAgent.parallel(shared)
+    game.train(steps=4096, cores=2)
+    assert game.brains["shared"].model.n_envs == 4
+    assert game.evaluate(5)["a"].mean_reward > 5
+
+
+def shared():
+    x = {"a": 0.0, "b": 0.0}
+    game = MultiAgent(["a", "b"], lambda n: [x[n] / 10], lambda: x.update(a=0.0, b=0.0), lambda n: 1.0 if n in x and x["moved", n] > 0 else 0.0, time_limit=10, verbose=0,
+                      algorithm_params={"n_steps": 64, "batch_size": 64, "learning_rate": 1e-3})  # fmt: skip
+    x["moved", "a"] = x["moved", "b"] = 0
+    return game.action("up", lambda n: x.update({("moved", n): 1})).action("down", lambda n: x.update({("moved", n): -1}))
+
+
+def test_team_core_errors():
+    with pytest.raises(RLHookError, match="MultiAgent.parallel"):
+        tag().train(steps=10, cores=2)
+    with pytest.raises(RLHookError, match="must return a MultiAgent"):
+        MultiAgent.parallel(lambda: 3)
+    game = tag()
+    game._make_fn = crashing
+    with pytest.raises(RLHookError, match="worker process crashed"):
+        game.train(steps=128, cores=2)
+
+
+def test_pausing_a_team():
+    import threading
+    import time
+
+    game = tag()
+    thread = threading.Thread(target=game.train, kwargs={"steps": 10**6})
+    thread.start()
+    while not game.stats["cat"].total_steps:
+        time.sleep(0.01)
+    game.pause()
+    time.sleep(0.3)
+    then = [s.total_steps for s in game.stats.values()]
+    time.sleep(0.4)
+    assert [s.total_steps for s in game.stats.values()] == then
+    game.unpause()
+    time.sleep(0.4)
+    game.stop()
+    thread.join(30)
+    assert sum(s.total_steps for s in game.stats.values()) > sum(then)

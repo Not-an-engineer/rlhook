@@ -1,8 +1,9 @@
 @echo off
 setlocal enabledelayedexpansion
 cd /d "%~dp0"
+rem The PyPI token is kept in the Windows Credential Manager, not in this file.
+rem To replace it: python tools\pypi_token.py new
 set TWINE_USERNAME=__token__
-set TWINE_PASSWORD=pypi-AgEIcHlwaS5vcmcCJGE2MjQwMTkwLTNlZjktNDQ0Mi1iMTlkLWRiMWQ0NDQ0ZmVmNAACDlsxLFsicmxob29rIl1dAAIsWzIsWyI1YWJjMGYxNC01YjE4LTQ2MDAtODBlZi1jODczMDg1YmViMDkiXV0AAAYgTnTWx8E5k7FExjw91bM1hSrHUlVkeSnzFdoSsIa3F_A
 
 echo.
 set /p DO_PYPI="Upload to PyPI? (Y/N): "
@@ -10,6 +11,12 @@ if /i "!DO_PYPI!"=="Y" goto :pypi_flow
 goto :git_step
 
 :pypi_flow
+python tools\pypi_token.py
+if errorlevel 1 (
+    echo PyPI upload skipped.
+    goto :git_step
+)
+
 rem Asks for any version number, checks it against PyPI, and saves it in pyproject.toml
 python tools\set_version.py %*
 if errorlevel 1 (

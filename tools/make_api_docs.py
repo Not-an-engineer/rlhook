@@ -5,7 +5,7 @@ from pathlib import Path
 
 import rlhook
 
-CLASSES = [rlhook.RLHook, rlhook.MultiAgent, rlhook.TrainingStats, rlhook.EvalResult, rlhook.RewardReport, rlhook.Shaping,
+CLASSES = [rlhook.RLHook, rlhook.MultiAgent, rlhook.TrainingStats, rlhook.TrainingRun, rlhook.RunStats, rlhook.TuneResult, rlhook.EvalResult, rlhook.RewardReport, rlhook.Shaping,
            rlhook.Numbers, rlhook.Image, rlhook.Video, rlhook.Grid, rlhook.Audio]  # fmt: skip
 
 

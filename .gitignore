@@ -9,3 +9,4 @@ checkpoints/
 !tests/data/*.zip
 *.part
 *_buffer.pkl
+*_training/

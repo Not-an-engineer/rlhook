@@ -2,6 +2,7 @@
 from __future__ import annotations
 
 import copy
+import multiprocessing
 import os
 import random
 import tempfile
@@ -16,11 +17,11 @@ from gymnasium import spaces
 from stable_baselines3.common.callbacks import BaseCallback, CallbackList
 from stable_baselines3.common.vec_env import DummyVecEnv, SubprocVecEnv, VecMonitor
 
-from . import algorithms, networks, rewards, viewer
+from . import algorithms, background, grow, networks, rewards, tuning, viewer
 from .controls import ACTION, ActionGroup, Choice, Control, ControlScheme, GymScheme, Toggle
 from .errors import ActionError, IncompatibleAlgorithmError, ModelMismatchError, ObservationError, RLHookError, RLHookWarning
 from .observations import ObservationPipeline, Size
-from .training import EvalResult, HookCallback, SelfPlayCallback, TrainingStats, read_meta, save_model, zip_path
+from .training import EvalResult, HookCallback, SelfPlayCallback, TrainingStats, checkpoint_path, read_meta, save_model, zip_path
 
 
 class _Factory:
@@ -31,6 +32,8 @@ class _Factory:
 
     def __call__(self) -> "RLHook":
         torch.set_num_threads(1)
+        if multiprocessing.current_process().name != "MainProcess":
+            background.ignore_ctrl_c()  # the training process decides when to stop
         hook = self.make()
         for key, value in self.settings.items():
             setattr(hook, key, value)
@@ -68,8 +71,8 @@ class RLHook(gym.Env):
             ``{name: fn}`` / ``{name: (fn, weight)}``.
         done_fn: Returns True when the episode is over.
         device: "auto", "cpu" or "cuda". Auto uses the GPU only where it helps.
-        brain_size: Neurons in each hidden layer.
-        learning_rate: How fast the AI learns.
+        brain_size: Neurons in each hidden layer. Default: (256, 256).
+        learning_rate: How fast the AI learns. Default: 0.0003.
         model_path: Where the brain is saved, without ``.zip``.
         algorithm: "auto", a name such as "ppo" or "sac", or a class with the
             Stable-Baselines3 interface.
@@ -119,8 +122,8 @@ class RLHook(gym.Env):
         reward_fn: Union[Callable, Mapping],
         done_fn: Optional[Callable] = None,
         device: str = "auto",
-        brain_size: Sequence[int] = (256, 256),
-        learning_rate: Any = 3e-4,
+        brain_size: Optional[Sequence[int]] = None,
+        learning_rate: Any = None,
         model_path: str = "rlhook_brain",
         _make_fn: Optional[Callable] = None,
         *,
@@ -167,8 +170,10 @@ class RLHook(gym.Env):
             raise RLHookError(f"[rlhook] second_brain can't change {sorted(unknown)}. It can change {sorted(self._SECOND)}.")
         self.obs_fn, self.reset_fn, self.reward_fn, self.done_fn = obs_fn, reset_fn, reward_fn, done_fn
         self.device = device
-        self.brain_size = list(brain_size)
-        self.learning_rate = learning_rate
+        # Settings that were asked for, not just left at their default. Resuming respects these.
+        self._asked = {k for k, v in (("brain_size", brain_size), ("learning_rate", learning_rate)) if v is not None}
+        self.brain_size = list(brain_size) if brain_size is not None else [256, 256]
+        self.learning_rate = learning_rate if learning_rate is not None else 3e-4
         self.model_path = model_path
         self._make_fn = _make_fn
         self.algorithm, self.algorithm_params = algorithm, dict(algorithm_params or {})
@@ -203,10 +208,12 @@ class RLHook(gym.Env):
         self._built = False
         self._overrides: Dict[str, Any] = {}
         self._held: Dict[str, Any] = {}
+        self._acting: Dict[int, Dict[str, Any]] = {}  # act()'s current decision, per player
         self._totals: Dict[str, float] = {}
         self._mask: Any = None  # kept until the game moves on, since legal_fn can be slow
         self._worker = False
         self._paused = self._stop = False
+        self._stop_time = 0.0
         self._lstm: Any = None
         self._episode_start = True
         self._player = self._turn = 0
@@ -218,6 +225,9 @@ class RLHook(gym.Env):
         self._other: Any = None
         self.input_names, self.output_names = input_names, output_names
         self._net: Any = None  # a viewer.Feed while the network is being shown
+        self.run: Any = None  # the background training, if start_training() was used
+        self._fresh: Any = None
+        self._told_failure = False
 
     # ------------------------------------------------------------------
     # Other ways to build one
@@ -238,6 +248,7 @@ class RLHook(gym.Env):
             if not hasattr(hook, key):
                 warnings.warn(f"[rlhook] parallel() got an unknown setting '{key}'.", RLHookWarning, stacklevel=2)
             setattr(hook, key, value)
+            hook._asked.add(key)
             if key in cls._SHARED:
                 shared[key] = value
         hook._built = False
@@ -630,12 +641,12 @@ class RLHook(gym.Env):
     def begin_episode(self) -> None:
         """Tell the AI a new episode started, when you run your own loop with ``act``.
 
-        Clears stacked frames, memory, held controls and reward totals.
+        Clears stacked frames, memory, held decisions and controls, and reward totals.
         """
         self._build_spaces()
         self._pipe.begin()
         self._lstm, self._episode_start = None, True
-        self._held, self._mask = {}, None
+        self._held, self._acting, self._mask = {}, {}, None
         self._totals = {}
         self.episode_reward, self.episode_length = 0.0, 0
         for part in self._resettable:
@@ -656,12 +667,7 @@ class RLHook(gym.Env):
         return obs, reward, done, cut, info
 
     def _advance(self, values: Dict[str, Any]) -> Tuple[float, bool, bool]:
-        if self._holds:
-            for part in self._holds:
-                if self.episode_length % part.every and part.name in self._held:
-                    values[part.name] = self._held[part.name]
-                else:
-                    self._held[part.name] = values[part.name]
+        self._hold(values, self._held, self.episode_length)
         reward, done, cut, obs = 0.0, False, False, None
         repeat = self.action_repeat
         for _ in range(repeat):
@@ -688,6 +694,14 @@ class RLHook(gym.Env):
         if self.time_limit and self.episode_length >= self.time_limit and not done:
             cut = True
         return reward, done, cut
+
+    def _hold(self, values: Dict[str, Any], held: Dict[str, Any], decision: int) -> None:
+        """Keep controls with ``every=`` at their last value until it's their turn to change."""
+        for part in self._holds:
+            if decision % part.every and part.name in held:
+                values[part.name] = held[part.name]
+            else:
+                held[part.name] = values[part.name]
 
     def _execute(self, values: Dict[str, Any], args: tuple = ()) -> None:
         if self._overrides:
@@ -756,11 +770,13 @@ class RLHook(gym.Env):
             other.stats, other.model, other._pool, other._rival = TrainingStats(), None, [], None
             other._totals, other._overrides, other._held, other._built = {}, {}, {}, False
             other._np_random = None
+            other._asked, other._acting = set(self._asked), {}
             if self.seed_value is not None:
                 other.seed_value = self.seed_value + 1
             if other._seat == 1:
                 for key, value in self.second_brain.items():
                     setattr(other, key, list(value) if key == "brain_size" else value)
+                    other._asked.add(key)
             self._other = other
         self._other._build_spaces()
         return self._other
@@ -995,7 +1011,7 @@ class RLHook(gym.Env):
         steps: Optional[int] = None,
         cores: Union[int, str] = 1,
         save_every: Optional[int] = 25_000,
-        resume: bool = False,
+        resume: Union[bool, str] = False,
         render_fn: Optional[Callable] = None,
         render_every: int = 1,
         *,
@@ -1019,11 +1035,16 @@ class RLHook(gym.Env):
             cores: Worker processes, or "auto". Above 1 needs ``RLHook.parallel`` (or
                 ``from_env``/``from_class`` with an id, function or class).
             save_every: Steps between checkpoints in ``./checkpoints``. None turns them off.
-            resume: Continue from the saved brain, if there is one.
+            resume: Continue from the saved brain, if there is one. A new ``learning_rate`` is
+                applied; asking for a different ``brain_size`` or ``algorithm`` is an error.
+                ``"grow"`` also accepts a brain from before you added inputs or actions. New
+                inputs go at the end of the list (or anywhere, with ``input_names`` or a dict).
             render_fn, render_every: Draw the game while training (cores=1 only).
             episodes: Stop after this many episodes instead.
             stop_when: Checked every step with this RLHook; return True to stop.
-            eval_every: Test the AI this often, and keep the best as ``<model_path>_best``.
+            eval_every: Test the AI this often, and keep the best as ``<model_path>_best``. With
+                ``self_play="separate"``, each brain is tested against random moves, and
+                ``ai.load("<model_path>_best")`` loads the best pair.
             eval_env: A separate RLHook to test on. Made automatically when possible.
             self_play_every: Steps between new self-play opponents.
             rounds: With ``self_play="separate"``: how often the two brains take turns learning.
@@ -1056,16 +1077,34 @@ class RLHook(gym.Env):
         if self._separate:
             if self._seat == 1:
                 raise RLHookError("[rlhook] train both brains together, with ai.train(). ai.second is for looking at player 1's brain.")
-            for name, value in (("eval_every", eval_every), ("episodes", episodes), ("save_buffer", save_buffer)):
+            for name, value in (("episodes", episodes), ("save_buffer", save_buffer)):
                 if value:
                     raise RLHookError(f"[rlhook] {name} isn't available with self_play='separate'.")
-            return self._train_both(steps or 50_000, cores, save_every, resume, render_fn, render_every, stop_when, rounds, callback, tensorboard)
-        self._paused = self._stop = False
+        try:
+            if self._separate:
+                return self._train_both(steps or 50_000, cores, save_every, resume, render_fn, render_every, stop_when, rounds, callback, tensorboard,
+                                        eval_every, eval_episodes, eval_env)  # fmt: skip
+            return self._train_one(steps, cores, save_every, resume, render_fn, render_every, episodes, stop_when, eval_every, eval_episodes,
+                                   eval_env, self_play_every, save_buffer, callback, progress_bar, tensorboard)  # fmt: skip
+        finally:
+            for side in (self, self._other):
+                if side is not None:
+                    side._stop = False  # a stop only counts for one training
+
+    def _train_one(self, steps, cores, save_every, resume, render_fn, render_every, episodes, stop_when, eval_every, eval_episodes,
+                   eval_env, self_play_every, save_buffer, callback, progress_bar, tensorboard) -> TrainingStats:  # fmt: skip
+        """Training for a single brain."""
+        resume = self._grow_first(resume)
+        if self._stopped_early():
+            self.stats = TrainingStats()
+            self._never_began()
+            return self.stats
         self.check()
         algo, reason = self._choose(cores)
         self.algorithm_reason = reason
         budget = int(steps if steps is not None else 50_000 if episodes is None else 10**9)
         planned = budget if steps is not None or episodes is None else episodes * (self.time_limit or 500)
+        planned = planned if planned < background.ENDLESS else 1_000_000
         tester = None
         if eval_every:
             tester = eval_env or (self._make_tester() if self._make_fn else None)
@@ -1077,9 +1116,13 @@ class RLHook(gym.Env):
         resuming = resume and os.path.exists(zip_path(path))
         if resume and not resuming:
             self._say(f"No {zip_path(path)} yet, so starting fresh.")
+        if resuming:
+            algo, reason = self._check_resume(path, algo, reason)
+            device = self._pick_device(algo)
         self._advise(algo, budget, cores)
 
         self.stats = TrainingStats()
+        previous = self.model
         vec: Any = None
         try:
             if cores > 1:
@@ -1094,7 +1137,7 @@ class RLHook(gym.Env):
             if resuming:
                 self._say(f"Resuming from {zip_path(path)}...")
                 self.model = self._load_file(path, env=vec, device=device)
-                self._warn_ignored_on_resume(algo)
+                self._resume_settings()
                 if tensorboard:
                     self.model.tensorboard_log = tensorboard
                 if os.path.exists(f"{path}_buffer.pkl") and hasattr(self.model, "load_replay_buffer"):
@@ -1105,6 +1148,10 @@ class RLHook(gym.Env):
             self.render_every = max(1, int(render_every))
             hooks = self._callbacks(callback, cores, save_every, episodes, stop_when, eval_every, eval_episodes, tester, self_play_every, resuming)
             extra: Dict[str, Any] = {} if not progress_bar or budget >= 10**9 else {"progress_bar": True}
+            if self._stop:  # while everything was being set up
+                self.model = previous
+                self._never_began()
+                return self.stats
             try:
                 self.model.learn(total_timesteps=budget, callback=CallbackList(hooks), reset_num_timesteps=not resuming, **extra)
             except KeyboardInterrupt:
@@ -1133,21 +1180,43 @@ class RLHook(gym.Env):
         self._say(f"Training finished: {self.stats}")
         return self.stats
 
-    def _train_both(self, steps, cores, save_every, resume, render_fn, render_every, stop_when, rounds, callback, tensorboard) -> TrainingStats:
+    def _train_both(self, steps, cores, save_every, resume, render_fn, render_every, stop_when, rounds, callback, tensorboard,
+                    eval_every=None, eval_episodes=5, eval_env=None) -> TrainingStats:  # fmt: skip
         """Training for ``self_play="separate"``: one brain learns while the other one stands still."""
         if rounds < 1:
             raise RLHookError(f"[rlhook] rounds must be above 0, got {rounds}.")
         sides = self._both()
+        tester = None
+        if eval_every:
+            tester = eval_env or (self._make_tester() if self._make_fn else None)
+            if tester is None:
+                raise RLHookError("[rlhook] eval_every needs a second copy of the game: use RLHook.parallel(...), or pass eval_env=.")
+        best: Dict[int, float] = {}
+
+        def test(seat: int) -> EvalResult:
+            """How well one player does against random moves, which never get better or worse."""
+            tester.model, tester.second.model = self.model, self.second.model
+            return tester.evaluate(eval_episodes)[seat]
+
+        early = [side._stopped_early() for side in sides]
         for side in sides:
-            side._paused = side._stop = False
             side.stats = TrainingStats()
+        if any(early):
+            self._never_began()
+            return self.stats
         self.check()
+        resume = self._grow_first(resume)
+        plans = []
+        for side in sides:  # look at both before changing anything
+            algo, reason = side._choose(cores)
+            side._resumed = resume and os.path.exists(zip_path(side._brain_path()))
+            plans.append(side._check_resume(side._brain_path(), algo, reason) if side._resumed else (algo, reason))
+        previous, began = [side.model for side in sides], False
         folder = tempfile.TemporaryDirectory(prefix="rlhook_")
         vecs: List[Any] = []
         chunk = 1
         try:
-            for side in sides:
-                algo, side.algorithm_reason = side._choose(cores)
+            for side, (algo, side.algorithm_reason) in zip(sides, plans):
                 if cores > 1:
                     settings = {**getattr(self, "_worker_settings", {}), "self_play": "separate", "_seat": side._seat}
                     vec: Any = _Workers([_Factory(self._make_fn, settings)] * cores)
@@ -1155,16 +1224,22 @@ class RLHook(gym.Env):
                     vec = DummyVecEnv([lambda side=side: side])
                 vecs.append(VecMonitor(vec))
                 path, device = side._brain_path(), side._pick_device(algo)
-                side._resumed = resume and os.path.exists(zip_path(path))
                 if side._resumed:
                     side.model = side._load_file(path, env=vecs[-1], device=device)
+                    side._resume_settings()
                 else:
-                    side.model = side._new_model(algo, vecs[-1], device, steps, cores, tensorboard)
+                    side.model = side._new_model(algo, vecs[-1], device, steps if steps < background.ENDLESS else 1_000_000, cores, tensorboard)
                     side._pool.clear()
                 self._say(f"Player {side._seat}: {'continuing' if side._resumed else 'new brain'}, {algo.name.upper()}, because {side.algorithm_reason}")
                 side._advise(algo, steps, cores)
                 chunk = max(chunk, getattr(side.model, "n_steps", 1) * cores)
+            if steps >= background.ENDLESS:
+                rounds = steps // max(chunk, 20_000)  # keep taking turns until stopped
             turns = max(1, min(rounds, steps // chunk))
+            if any(side._stop for side in sides):  # while everything was being set up
+                self._never_began()
+                return self.stats
+            began = True
             for turn in range(turns):
                 for side, vec, other in zip(sides, vecs, sides[::-1]):
                     if turn or other._seat == 0 or other._resumed:  # an untrained rival is no better than a random one
@@ -1174,24 +1249,30 @@ class RLHook(gym.Env):
                         os.remove(zip_path(rival))
                     path = side._brain_path()
                     hook = HookCallback(side, save_every=save_every or 0, envs=cores, stop_when=stop_when and (lambda _: stop_when(self)),
-                                        checkpoint=lambda n, b=side, p=path: b._save_file(os.path.join("./checkpoints/", f"{p}_{n}_steps")))  # fmt: skip
+                                        checkpoint=lambda n, b=side, p=path: b._save_file(checkpoint_path(p, n)), eval_every=eval_every,
+                                        evaluate=lambda s=side._seat: test(s), ties=True,
+                                        on_best=lambda b=side: b._save_file(b._brain_path(f"{self._base_path()}_best")))  # fmt: skip
+                    hook.best = best.get(side._seat, -np.inf)
                     extra = [] if callback is None else list(callback) if isinstance(callback, (list, tuple)) else [callback]
                     shown = [viewer.NetworkCallback(side, self._net)] if self._net is not None else []
                     side.model._last_obs = None  # start with a new game, since the other player used this one
                     side.render_fn, side.render_every = (render_fn if cores == 1 else None), max(1, int(render_every))
                     side.model.learn(max(1, steps // turns), callback=CallbackList([hook, *shown, *extra]), reset_num_timesteps=turn == 0 and not side._resumed)
                     side.render_fn = None
+                    best[side._seat] = hook.best
                     if side._stop or hook.stopped:
                         return self.stats
-                self._say(f"Round {turn + 1} of {turns}: player 0 averages {self.stats.mean_reward():.2f}, player 1 {self.second.stats.mean_reward():.2f}")
+                self._say(f"Round {turn + 1}{f' of {turns}' if turns < 10_000 else ''}: player 0 averages {self.stats.mean_reward():.2f}, player 1 {self.second.stats.mean_reward():.2f}")
         except KeyboardInterrupt:
             print("\n[rlhook] Stopped early—saving progress...")
         except (EOFError, BrokenPipeError, ConnectionResetError) as exc:
             raise RLHookError("[rlhook] a worker process crashed. Its own error is printed above. Try cores=1 to see the problem directly.") from exc
         finally:
-            for side in sides:
+            for side, before in zip(sides, previous):
                 side.render_fn = None
-                if side.model is not None:
+                if not began:
+                    side.model = before
+                elif side.model is not None:
                     self._say(f"Saved player {side._seat}'s brain to {side._save_file(side._brain_path())}")
             if cores > 1:
                 for vec in vecs:
@@ -1200,15 +1281,17 @@ class RLHook(gym.Env):
                     except (EOFError, BrokenPipeError, ConnectionResetError):
                         pass
             folder.cleanup()
+            if tester is not None and eval_env is None:
+                tester.close()
             self.begin_episode()
         return self.stats
 
-    def _new_model(self, algo, env, device, steps, cores, tensorboard) -> Any:
+    def _new_model(self, algo, env, device, steps, cores, tensorboard, policy_kwargs=None) -> Any:
         params = algorithms.default_params(algo, space=self._action_space, obs_bytes=self._pipe.nbytes, steps=steps, envs=cores)
         params["learning_rate"] = self.learning_rate
         if self.self_play and algo.name in ("ppo", "a2c", "maskable_ppo"):
             params["ent_coef"] = 0.01  # keep trying other moves, or both sides settle into one narrow style
-        kwargs = self._policy_kwargs()
+        kwargs = self._policy_kwargs() if policy_kwargs is None else policy_kwargs
         if kwargs or isinstance(algo.path, str):
             params["policy_kwargs"] = kwargs
         if self.seed_value is not None:
@@ -1233,7 +1316,7 @@ class RLHook(gym.Env):
         path = self._brain_path()
 
         def checkpoint(step: int) -> None:
-            self._save_file(os.path.join("./checkpoints/", f"{path}_{step}_steps"))
+            self._save_file(checkpoint_path(path, step))
 
         def evaluate() -> EvalResult:
             tester.model = self.model
@@ -1283,9 +1366,197 @@ class RLHook(gym.Env):
         space = self._pipe.space
         return list(space.spaces.items()) if self._pipe.is_dict else [("", space)]
 
-    def _warn_ignored_on_resume(self, algo) -> None:
-        if self.algorithm_params:
-            self._say("Resuming keeps the saved brain's settings; algorithm_params only apply to new brains.")
+    def _grow_first(self, resume: Any) -> bool:
+        """With ``resume="grow"``, make the saved brains fit first. After that it's a normal resume."""
+        if isinstance(resume, str) and resume != "grow":
+            raise RLHookError(f"[rlhook] resume must be True, False or 'grow', got {resume!r}.")
+        if resume == "grow":
+            for side in self._both():
+                if os.path.exists(zip_path(side._brain_path())):
+                    grow.grow(side, side._brain_path())
+        return bool(resume)
+
+    def _check_resume(self, path: str, algo: Any, reason: str) -> Tuple[Any, str]:
+        """Refuse to resume a brain that can't become what was asked for.
+
+        Returns the algorithm that will really be used, and why. Only settings that were
+        asked for count, so a script that leaves them out continues with the saved ones.
+        """
+        file = zip_path(path)
+        saved = self._load_file(path, device="cpu")
+        theirs = algorithms.lookup(type(saved))
+        family = {"maskable_ppo": "ppo", "recurrent_ppo": "ppo"}
+        advice = "Leave the setting out to continue with the saved brain, or use resume=False or another model_path to train a new one."
+        if self.algorithm != "auto":
+            wanted = algorithms.lookup(self.algorithm)
+            if wanted.name != theirs.name and not (wanted.name == "ppo" and family.get(theirs.name) == "ppo"):
+                raise ModelMismatchError(
+                    f"[rlhook] can't resume {file} with a different algorithm: it was trained with {theirs.name.upper()}, and you asked for {wanted.name.upper()}. {advice}"
+                )
+        kwargs = getattr(saved, "policy_kwargs", None) or {}
+        now = self._policy_kwargs()
+
+        def sizes(value: Any) -> Any:
+            if isinstance(value, dict):
+                return {k: sizes(v) for k, v in value.items()}
+            return [int(v) for v in value] if isinstance(value, (list, tuple)) else value
+
+        asked = "brain_size" in self._asked or self.brain_size != [256, 256] or "net_arch" in self.policy_params
+        ours, was = sizes(now.get("net_arch")), sizes(kwargs.get("net_arch"))
+        if asked and self.policy == "auto" and ours != was:
+            raise ModelMismatchError(
+                f"[rlhook] can't resume {file} with a different brain_size: it was trained with {was or 'the default size'}, "
+                f"and you asked for {ours or self.brain_size}. {advice}"
+            )
+        ignored = [k for k in ("activation_fn", "features_extractor_class", "features_extractor_kwargs") if k in now and now[k] != kwargs.get(k)]
+        if ignored or (self.memory and not theirs.memory):
+            names = {"activation_fn": "activation", "features_extractor_class": "the features extractor", "features_extractor_kwargs": "normalize or features_params"}
+            what = [names[k] for k in ignored] + (["memory"] if self.memory and not theirs.memory else [])
+            warnings.warn(f"[rlhook] {file} was trained with other settings for {', '.join(what)}. Resuming keeps the saved ones.", RLHookWarning, stacklevel=5)
+        return theirs, reason if theirs.name == algo.name else "that is what the saved brain uses"
+
+    def _resume_settings(self) -> None:
+        """Give a resumed brain the settings that can still change."""
+        params = dict(self.algorithm_params)
+        asked = "learning_rate" in params or "learning_rate" in self._asked or self.learning_rate != 3e-4
+        rate = params.pop("learning_rate", self.learning_rate)
+        old = getattr(self.model, "learning_rate", None)
+        if asked and rate != old:
+            if hasattr(self.model, "_setup_lr_schedule"):
+                self.model.learning_rate = rate
+                self.model._setup_lr_schedule()
+                self._say(f"Learning rate: {rate if not callable(rate) else 'your schedule'} (was {old if not callable(old) else 'a schedule'})")
+            else:
+                warnings.warn("[rlhook] this algorithm can't change its learning rate when resuming, so it keeps the saved one.", RLHookWarning, stacklevel=4)
+        if params:
+            self._say("Resuming keeps the saved brain's other settings; algorithm_params only apply to new brains.")
+
+    def tune(self, minutes: float = 20, *, cores: Union[int, str] = 1, tries: int = 12) -> "tuning.TuneResult":
+        """Try different settings on your game for a while, and use the best ones from now on.
+
+        Many settings get a short training each, the better half gets a longer one, and so
+        on. Your current settings are always among them, and stay unless something clearly
+        beats them. ``print()`` the result to see the table and the code to keep the winner::
+
+            print(ai.tune(minutes=20))
+            ai.train(steps=500_000)      # uses what tune() found
+
+        Your saved brain isn't touched; the best one from tuning is ``<model_path>_tuned.zip``.
+        Settings you gave yourself, such as ``learning_rate``, are left alone.
+        """
+        if self.self_play:
+            raise RLHookError("[rlhook] tune() doesn't work with self_play yet: scores against a changing opponent can't be compared.")
+        if minutes <= 0 or tries < 2:
+            raise RLHookError("[rlhook] tune() needs minutes above 0 and at least 2 tries.")
+        if cores == "auto":
+            cores = max(1, (os.cpu_count() or 2) - 1) if self._make_fn else 1
+        if cores > 1 and self._make_fn is None:
+            raise RLHookError("[rlhook] to use cores > 1, create your AI with RLHook.parallel(make_game).")
+        self._build_spaces()
+        self._stop = False
+        return tuning.tune(self, minutes, int(cores), tries, lambda: _Workers([_Factory(self._make_fn, getattr(self, "_worker_settings", {}))] * int(cores)))
+
+    # ------------------------------------------------------------------
+    # Training while the game is open
+    # ------------------------------------------------------------------
+    _TRAINER = ("algorithm", "algorithm_params", "brain_size", "learning_rate", "policy", "policy_params", "activation", "features_extractor",
+                "features_params", "normalize", "memory", "second_brain", "seed_value", "verbose", "_device", "_asked")  # fmt: skip
+
+    def start_training(
+        self, steps: Optional[int] = None, cores: Union[int, str] = "auto", resume: Any = True, *, save_seconds: float = 10.0, **options: Any,
+    ) -> "background.TrainingRun":  # fmt: skip
+        """Train in the background while your game stays open. Returns right away.
+
+        Call ``ai.refresh()`` in the game loop to pick up the newest brain::
+
+            def make_game():
+                game = Game()                  # no window in here
+                return RLHook(game.see, game.reset, game.reward, game.over).action(...)
+
+            if __name__ == "__main__":
+                ai = RLHook.parallel(make_game)
+                run = ai.start_training()
+                while playing:
+                    ai.refresh()
+                    ai.act()
+                    draw(run.stats)
+                run.stop()
+
+        If the game closes or crashes, training saves the brain and ends by itself.
+
+        Args:
+            steps: Stop after this many decisions. Default: train until ``run.stop()``.
+            cores: Games to run at once. "auto" leaves one core for your game.
+            resume: Continue from the saved brain and its statistics, if there is one. Can be "grow".
+            save_seconds: Time between saves, and so how fresh ``refresh()`` can be.
+            options: Any other option of ``train()``, such as ``eval_every``.
+        """
+        if self._make_fn is None:
+            raise RLHookError("[rlhook] start_training() needs a function that builds the game, so that training can have its own copy: "
+                              "ai = RLHook.parallel(make_game).")  # fmt: skip
+        if self.run is not None and self.run.running:
+            raise RLHookError("[rlhook] this AI is already training in the background. Call run.stop() first.")
+        bad = {"render_fn", "render_every", "show_network", "eval_env", "progress_bar"} & set(options)
+        if bad:
+            raise RLHookError(f"[rlhook] {', '.join(sorted(bad))} can't be used with start_training(), because the training runs in another process.")
+        if steps is not None and steps < 1:
+            raise RLHookError(f"[rlhook] steps must be above 0, got {steps}.")
+        if cores == "auto":
+            cores = max(1, (os.cpu_count() or 2) - 1)
+        self._build_spaces()
+        resume = self._grow_first(resume)
+        for side in self._both():  # report settings that don't fit right here, not in the other process
+            algo, reason = side._choose(cores)
+            if resume and os.path.exists(zip_path(side._brain_path())):
+                side._check_resume(side._brain_path(), algo, reason)
+        options = {"save_every": None, "progress_bar": False, **options}
+        self._told_failure = False
+        for side in self._both():
+            side._fresh = background.Refresher(side._read_brain, side._brain_path())
+            if resume:
+                side._fresh.mark = None  # whatever is saved is worth loading
+            else:
+                side.model = None  # play at random until the new brain's first save
+        self.run = background.TrainingRun(self, steps, cores, resume, save_seconds, options)
+        return self.run
+
+    def refresh(self, wait: bool = False) -> bool:
+        """Use the newest saved brain. Cheap enough to call every frame.
+
+        A new brain is loaded on the side, so the game doesn't stutter, and is used from the
+        first call after that. Returns True when that happens. ``wait=True`` waits for it.
+        """
+        changed = False
+        for side in self._both():
+            if side._fresh is None:
+                side._build_spaces()
+                side._fresh = background.Refresher(side._read_brain, side._brain_path())
+                side._fresh.mark = None  # load it once, to be sure it's the newest
+            model = side._fresh.poll(wait)
+            if model is not None:
+                side.model, changed = model, True
+        run = self.run
+        if run is not None and not run.running and run.stats.state == "failed" and not self._told_failure:
+            self._told_failure = True
+            warnings.warn(f"[rlhook] background training failed: {run.stats.error}", RLHookWarning, stacklevel=2)
+        return changed
+
+    def _read_brain(self) -> Any:
+        return self._load_file(self._brain_path())
+
+    def _base_path(self) -> str:
+        path = os.fspath(self.model_path)
+        return path[:-4] if path.endswith(".zip") else path
+
+    def _for_trainer(self) -> Dict[str, Any]:
+        """The settings a training process needs to build the same AI."""
+        out = {name: getattr(self, name) for name in self._TRAINER}
+        return {**out, "model_path": os.path.abspath(self._base_path()), "_worker_settings": dict(getattr(self, "_worker_settings", {}))}
+
+    def _apply_trainer(self, settings: Dict[str, Any]) -> None:
+        for name, value in {**settings["_worker_settings"], **settings}.items():
+            setattr(self, name, value)
+        self._built, self._other = False, None
 
     def pause(self) -> None:
         """Pause training from another thread or a callback, until ``unpause()``."""
@@ -1298,9 +1569,28 @@ class RLHook(gym.Env):
             side._paused = False
 
     def stop(self) -> None:
-        """Stop training after the current step and save. Safe to call from another thread."""
-        for side in self._both():
-            side._stop = True
+        """Stop training after the current step and save. Safe to call from another thread.
+
+        If training is only just about to start (within 5 seconds), it doesn't start, and
+        the saved brain stays as it was.
+        """
+        for side in (self, self._other):
+            if side is not None:
+                side._stop_time, side._stop = time.monotonic(), True
+
+    def _stopped_early(self) -> bool:
+        """Get ready for a new training. True if ``stop()`` was called just before it."""
+        self._paused = False
+        when = self._stop_time
+        if self._stop and time.monotonic() - when < 5:
+            return True
+        self._stop = False
+        if self._stop_time != when:  # stop() came in at this very moment
+            self._stop = True
+        return self._stop
+
+    def _never_began(self) -> None:
+        self._say("Training did not start, because stop() was called. The saved brain is unchanged.")
 
     # ------------------------------------------------------------------
     # Saving and loading
@@ -1325,7 +1615,37 @@ class RLHook(gym.Env):
         algo = algorithms.lookup(type(self.model))
         meta = {"rlhook": __version__, "algorithm": algo.name, "observations": self._pipe.describe(),
                 "controls": self._scheme.names, "actions": [n for n, _ in self.actions]}  # fmt: skip
+        if isinstance(self._scheme, ControlScheme):  # so that resume="grow" can tell what is new
+            groups = grow._groups_now(self)
+            meta["kinds"] = [kind for _, kind, _ in groups]
+            meta["options"] = {name: options for name, kind, options in groups if kind == "choice" and len(options) <= 5_000}
+        if self.input_names is not None:
+            meta["input_names"] = {k: list(v) for k, v in self.input_names.items()} if isinstance(self.input_names, Mapping) else list(self.input_names)
         return save_model(self.model, path, meta)
+
+    def export(self, path: Any) -> List[str]:
+        """Write the brain so it can play without PyTorch or RLHook, using only NumPy.
+
+        ``ai.export("neon_brain")`` writes ``neon_brain.npz`` (the numbers) and
+        ``neon_brain.py`` (the player). Ship both with your game::
+
+            from neon_brain import Brain
+
+            brain = Brain()
+            move = brain.act(obs)    # the same as ai.act(execute=False)
+
+        Works for PPO, A2C, DQN, SAC and TD3 brains without ``memory``. With
+        ``self_play="separate"`` it writes one of each for both players. Returns the file names.
+        """
+        from .export import write_brain
+
+        self._need_model()
+        sides = self._both()
+        out = []
+        for side in sides:
+            out += write_brain(side, f"{os.fspath(path)}_player{side._seat}" if len(sides) == 2 else path)
+        self._say(f"Exported the brain to {', '.join(out)}")
+        return out
 
     def load(self, path: Optional[Any] = None) -> "RLHook":
         """Load a brain (from ``model_path`` by default), or both with ``self_play="separate"``.
@@ -1336,6 +1656,7 @@ class RLHook(gym.Env):
         for side in self._both():
             side.model = side._load_file(side._brain_path(path))
             side._lstm, side._episode_start = None, True
+        self._acting = {}
         return self
 
     def _need_model(self) -> None:
@@ -1343,7 +1664,7 @@ class RLHook(gym.Env):
         if self.model is None or (len(self._both()) == 2 and self.second.model is None):
             self.load()
 
-    def _load_file(self, path: Any, env: Any = None, device: Optional[str] = None) -> Any:
+    def _load_file(self, path: Any, env: Any = None, device: Optional[str] = None, compare: bool = True) -> Any:
         file = zip_path(path)
         if not os.path.exists(file):
             raise FileNotFoundError(f"[rlhook] there is no trained brain at {os.path.abspath(file)}. Run train() first, or check model_path.")
@@ -1359,7 +1680,8 @@ class RLHook(gym.Env):
             model = algo.cls.load(file, env=None, device=device or self._pick_device(algo))
         except KeyError as exc:
             raise ModelMismatchError(f"[rlhook] {file} isn't a usable brain file ({exc}).") from exc
-        self._compare(model, meta, file)
+        if compare:
+            self._compare(model, meta, file)
         if env is None:
             return model
         # Loading twice costs little and gives SB3 the environment to size its buffers.
@@ -1373,13 +1695,13 @@ class RLHook(gym.Env):
                 hint = " This brain is from RLHook 0.2, which read images as plain numbers: add observation=rlhook.Numbers()."
             raise ModelMismatchError(
                 f"[rlhook] {file} was trained on different observations.\n  brain: {theirs}\n  now:   {ours}\n"
-                f"Undo the change to obs_fn, or train a new brain.{hint}"
+                f"Undo the change to obs_fn, train a new brain, or if you only added inputs, use train(resume='grow').{hint}"
             )
         theirs = getattr(model, "action_space", None)
         if theirs is not None and theirs != self._action_space:
             raise ModelMismatchError(
                 f"[rlhook] {file} was trained with different actions.\n  brain: {theirs} {meta.get('actions') or meta.get('controls') or ''}\n"
-                f"  now:   {self._action_space} {[n for n, _ in self.actions] or self._scheme.names}\nUndo the change, or train a new brain."
+                f"  now:   {self._action_space} {[n for n, _ in self.actions] or self._scheme.names}\nUndo the change, train a new brain, or if you only added some, use train(resume='grow')."
             )
         old, new = meta.get("actions"), [n for n, _ in self.actions]
         if (old and old != new) or (meta.get("controls") and meta["controls"] != self._scheme.names):
@@ -1425,7 +1747,7 @@ class RLHook(gym.Env):
         self._need_model()
         self._open_network(dots)
         for side in self._both():
-            obs = side._pipe.encode(side._see(side._player))
+            obs = side._pipe.encode(side._see(side._seat if self._separate else self._to_move()))
             if side.frame_stack > 1:
                 obs = side._peek()
             side._show(obs)
@@ -1451,19 +1773,35 @@ class RLHook(gym.Env):
     def act(self, execute: bool = True, deterministic: bool = True, player: Optional[int] = None) -> Any:
         """Ask the AI for one move, for use inside your own game loop.
 
+        Call it once per game step. With ``action_repeat`` or ``every=``, the AI only makes
+        a new decision as often as it did in training, and repeats the last one in between.
+        Call ``begin_episode()`` when a new round starts, so it doesn't carry one over.
+
         Returns the action's name if you only used ``action``. Otherwise returns a dict
         with every control, such as ``{"steering": 0.35, "brake": 0.0}``. With
         ``execute=False`` nothing is run, so you can apply the move yourself.
         ``player`` is only for self-play games (default: whoever's turn it is).
         """
-        self._need_model()
+        early = self.model is None and self.run is not None and self.run.running and self._fresh.look() == self._fresh.mark
+        if not early:
+            self._need_model()
         if player is None:
             player = self._whose_turn() if self.self_play else 0
         brain = self._partner() if self._separate and player != self._seat else self
-        if brain.model is None:
+        if brain.model is None and not early:
             brain._need_model()
-        raw = brain._decide(brain._pipe.push(self._see(player)), deterministic, player)
-        values = self._scheme.decode(raw)
+        now = self._acting.setdefault(player, {"left": 0, "decisions": 0, "held": {}})
+        if now["left"] <= 0:
+            if brain.model is None:  # training only just started: a random move until there is a brain
+                raw = self._scheme.sample(self.np_random, self._mask_for(player) if self.legal_fn else None)
+            else:
+                raw = brain._decide(brain._pipe.push(self._see(player)), deterministic, player)
+            now["values"] = self._scheme.decode(raw)
+            self._hold(now["values"], now["held"], now["decisions"])
+            now["decisions"] += 1
+            now["left"] = self.action_repeat
+        now["left"] -= 1
+        values = dict(now["values"])
         if execute:
             self._execute(values)
             if self.self_play:
@@ -1473,24 +1811,77 @@ class RLHook(gym.Env):
             values = {**values, **self._overrides}
         return self._scheme.public(values)
 
-    def raw_output(self) -> Dict[str, Any]:
+    def raw_output(self, player: Optional[int] = None) -> Dict[str, Any]:
         """What the network says about the current state, before a move is picked.
 
         Depending on the algorithm: probabilities per option, mean and spread per
         control, or a predicted score per action, plus the expected future reward.
+
+        ``"controls"`` has the same by name: ``{option: probability}`` for actions, choices
+        and toggles (a score with DQN), and ``{"mean": ..., "spread": ...}`` in its own units
+        for a continuous control. ``player`` is only for self-play games (default: whoever's
+        turn it is).
         """
         self._need_model()
+        if player is None:
+            player = self._to_move()
+        if self._separate and player != self._seat:
+            return self._partner().raw_output(player)
+        out = self._raw_output(player)
+        out["controls"] = self._name_outputs(out)
+        return out
+
+    def _name_outputs(self, out: Dict[str, Any]) -> Dict[str, Any]:
+        """The same numbers as in ``out``, sorted by control."""
+        flat = out.get("mean", out.get("output"))
+        if flat is None:
+            found = out["probabilities"] if "probabilities" in out else out["scores"]
+            each = list(found.values()) if isinstance(found, dict) else None
+            if isinstance(self._action_space, spaces.MultiBinary):
+                names = self._scheme.names if isinstance(self._scheme, ControlScheme) else [f"action {i}" for i in range(len(found))]
+                return {name: {False: 1 - float(p), True: float(p)} for name, p in zip(names, found)}
+            if isinstance(self._scheme, ControlScheme):
+                if self._scheme.only_actions:
+                    return {ACTION: dict(found)}
+                groups = [found] if len(self._scheme.parts) == 1 else each
+                return {p.name: {o: float(v) for o, v in zip(p.options, g)} for p, g in zip(self._scheme.parts, groups)}
+            if each is not None:
+                return {f"action {i}": {o: float(v) for o, v in enumerate(g)} for i, g in enumerate(each)}
+            return {ACTION: {o: float(v) for o, v in zip(self.output_names or range(len(found)), found)}}
+        spread, named, i = out.get("spread"), {}, 0
+        if not isinstance(self._scheme, ControlScheme):
+            low, high = self._action_space.low.ravel(), self._action_space.high.ravel()
+            for i, value in enumerate(flat):
+                name = self.output_names[i] if self.output_names else f"action {i}"
+                squashed = "output" in out  # SAC and TD3 answer in -1..1
+                named[name] = {"mean": float(low[i] + (value + 1) / 2 * (high[i] - low[i]) if squashed else np.clip(value, low[i], high[i]))}
+                if spread is not None:
+                    named[name]["spread"] = float(spread[i])
+            return named
+        for part, width in zip(self._scheme.parts, self._scheme.widths):
+            if isinstance(part, Control):
+                named[part.name] = {"mean": part.from_unit(flat[i])}
+                if spread is not None and part.low is not None and part.high is not None:
+                    named[part.name]["spread"] = float(spread[i]) * (part.high - part.low) / 2
+            elif isinstance(part, Toggle):
+                named[part.name] = {"score": float(flat[i])}  # on when above 0
+            else:
+                named[part.name] = {o: float(v) for o, v in zip(part.options, flat[i : i + width])}
+            i += width
+        return named
+
+    def _raw_output(self, player: int) -> Dict[str, Any]:
         policy = self.model.policy
         if hasattr(policy, "lstm_actor"):
             raise RLHookError("[rlhook] raw_output isn't available with memory=True.")
-        obs = self._pipe.push(self._see(self._player)) if self.frame_stack == 1 else self._peek()
+        obs = self._pipe.encode(self._see(player)) if self.frame_stack == 1 else self._peek()
         with torch.no_grad():
             tensor, _ = policy.obs_to_tensor(obs)
             if hasattr(policy, "q_net"):
                 return {"scores": self._label(policy.q_net(tensor)[0].cpu().numpy())}
             if not hasattr(policy, "get_distribution"):
                 return {"output": policy.actor(tensor, deterministic=True)[0].cpu().numpy() if self.model.__class__.__name__ == "SAC" else policy.actor(tensor)[0].cpu().numpy()}
-            extra = {"action_masks": self.action_masks()} if self.legal_fn and algorithms.lookup(type(self.model)).masks else {}
+            extra = {"action_masks": self._mask_for(player)} if self.legal_fn and algorithms.lookup(type(self.model)).masks else {}
             dist = policy.get_distribution(tensor, **extra)
             value = float(policy.predict_values(tensor)[0])
             inner = getattr(dist, "distribution", None)
@@ -1502,6 +1893,12 @@ class RLHook(gym.Env):
             if hasattr(inner, "probs") and inner.probs is not None:
                 return {"probabilities": self._label(inner.probs[0].cpu().numpy()), "value": value}
             return {"mean": inner.mean[0].cpu().numpy(), "spread": inner.stddev[0].cpu().numpy(), "value": value}
+
+    def _to_move(self) -> int:
+        """The player to look at when none is given: whoever moves now, or always 1 for ``ai.second``."""
+        if not self.self_play:
+            return 0
+        return 1 if self._separate and self._seat == 1 else self._whose_turn()
 
     def _peek(self) -> Any:
         frames = self._pipe._frames.copy()

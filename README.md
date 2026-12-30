@@ -131,15 +131,16 @@ stats = ai.train(steps=200_000)
 | Option | Does |
 | :--- | :--- |
 | `steps` / `episodes` / `stop_when=lambda ai: ...` | how long to train |
-| `resume=True` | continue from the saved brain |
+| `resume=True` | continue from the saved brain. A new `learning_rate` is applied; a different `brain_size` or `algorithm` gives an error, since those need a new brain |
+| `resume="grow"` | the same, but the game may have gained inputs or actions (see [below](#changing-the-game)) |
 | `save_every=25_000` | checkpoints in `./checkpoints` |
 | `cores=8` or `"auto"` | many games in parallel (see below) |
-| `eval_every=20_000` | test regularly and keep the best as `<model_path>_best.zip` |
+| `eval_every=20_000` | test regularly and keep the best as `<model_path>_best.zip` (both brains with `self_play="separate"`) |
 | `render_fn`, `render_every` | draw while training; without it training is headless |
 | `save_buffer=True` | also save SAC/TD3/DQN memories, for a smoother resume |
 | `callback`, `tensorboard` | Stable-Baselines3 callbacks and logs |
 
-Ctrl+C stops early and saves. From another thread or a callback, use `ai.pause()`, `ai.unpause()` and `ai.stop()`.
+Ctrl+C stops early and saves. From another thread or a callback, use `ai.pause()`, `ai.unpause()` and `ai.stop()`. A `stop()` up to 5 seconds before training starts counts too, and leaves the saved brain alone.
 
 `ai.stats` has rewards, lengths, reward parts, evaluations and algorithm losses, with `mean_reward()`, `to_csv(path)` and `to_json(path)`.
 
@@ -157,20 +158,89 @@ if __name__ == "__main__":        # required on Windows and macOS
     ai.train(steps=1_000_000, cores=8)
 ```
 
+### While the game is open
+
+`start_training()` trains in its own process, so your window stays smooth, and `refresh()` swaps in the newest brain:
+
+```python
+def build():                      # no window in here: training makes its own copies of the game
+    game = MyGame()
+    return RLHook(game.see, game.reset, game.score, game.over).action("Jump", game.jump)
+
+if __name__ == "__main__":        # required, or training would open your game again
+    ai = RLHook.parallel(build)
+    run = ai.start_training()     # all cores but one; continues from the saved brain
+    while playing:
+        ai.refresh()              # cheap: call it every frame
+        ai.act()                  # random moves until there is a first brain
+        show(run.stats.mean_reward(), run.stats.total_steps)
+    run.stop()                    # saves, and loads the final brain
+```
+
+* `run.stats` has `state`, `total_steps`, `steps_per_second`, `episodes`, `mean_reward()`, `best_reward` and `history` (for a graph). It carries on after a resume.
+* `run.pause()`, `run.unpause()`, `run.running`, `run.wait()`. For a button that doesn't freeze the window, use `run.stop(wait=False)`.
+* The brain is saved every 10 seconds (`save_seconds=10`). If the game closes or crashes, training notices, saves and ends.
+* Everything about it is in the folder `<model_path>_training`, with `log.txt` if something went wrong.
+
+[`examples/train_while_playing.py`](https://github.com/Not-an-engineer/rlhook/blob/main/examples/train_while_playing.py) is a complete game.
+
+### Changing the game
+
+A brain only fits the inputs and actions it was trained with. When you add some, keep what it learned:
+
+```python
+ai.train(steps=200_000, resume="grow")      # also start_training(resume="grow")
+```
+
+* **New inputs** have no influence at first, so it plays exactly as before. Add them at the end of the list. With a dict, or with `input_names`, they can go anywhere.
+* **New actions, options and controls** can go anywhere. The AI's favorite moves stay the same at first, but it does try the new ones while training.
+* Taking something out isn't possible. Keep sending 0 for an input you don't need, and use `legal_fn` for a move that's gone.
+* It works for PPO and A2C brains. The old brain is kept as `<model_path>_before_growing.zip`.
+
+### Finding better settings
+
+```python
+print(ai.tune(minutes=20))       # a table of what it tried, and the code to keep the winner
+ai.train(steps=500_000)          # uses the winner
+```
+
+Your current settings are always among the candidates and stay unless something clearly beats them. Your saved brain isn't touched. Scores from short trainings are a hint, not proof: more minutes make it more reliable.
+
 ## Using a trained AI
 
 ```python
 ai.act()                    # one move in your own game loop; returns "Jump" or {"steering": 0.35, ...}
 ai.act(execute=False)       # just ask, run nothing
-ai.begin_episode()          # call at the start of each round if you use frame_stack or memory
+ai.begin_episode()          # call at the start of each round (needed for frame_stack, memory, action_repeat, every=)
 ai.watch(episodes=3, fps=30)
 ai.evaluate(episodes=20)                                   # average score
 ai.evaluate(20, envs={"city": city_ai, "forest": forest_ai})  # on other levels
 ai.save("good.zip"); ai.load("good.zip")
-ai.raw_output()             # probabilities, or mean and spread per control
+ai.raw_output()["controls"]  # by name: {"Jump": 0.8, ...}, or {"mean": 0.35, "spread": 0.1} per dial
 ```
 
+Call `act()` once per game step. With `action_repeat=4` it decides on every 4th call and repeats that decision in between, just like in training.
+
 The brain loads by itself from `model_path` when needed. The file remembers its algorithm. Only load brains from people you trust: like most PyTorch model files, they can contain code.
+
+### Sharing a game without PyTorch
+
+PyTorch is a huge download for someone who only wants to play. Export the brain instead:
+
+```python
+ai.export("neon_brain")          # writes neon_brain.npz and neon_brain.py
+```
+
+Put both files next to your game. The player needs only NumPy:
+
+```python
+from neon_brain import Brain
+
+brain = Brain()
+move = brain.act(see())          # what obs_fn returns -> "Jump", or {"steering": 0.35, ...}
+```
+
+It makes the same moves as `ai.act(execute=False)`, and follows the same rules: once per game step, and `brain.begin_episode()` when a round starts. With legal moves, pass them: `brain.act(see(), legal=[...])`. It covers PPO, A2C, DQN, SAC and TD3 with every kind of observation, but not `memory=True` or your own network classes. An exported file contains only numbers and settings, never code.
 
 ## Algorithms
 
@@ -307,6 +377,8 @@ game.train(steps=500_000)
 
 Give teammates the same reward to make them cooperate. Separate brains learn in turns while the others hold still.
 
+To play several games at once, put the setup in a function: `MultiAgent.parallel(build).train(steps=500_000, cores="auto")`. `game.check()`, `print(game.summary())` and `game.debug_rewards()` work as for a single AI.
+
 ## Watching the network
 
 See the brain think, live, in its own window (`pip install pygame-ce`, or `pip install rlhook[viewer]`):
@@ -347,11 +419,12 @@ ai.inspect_model()              # algorithm, size and layers of the brain
 ## Limits
 
 * Self-play is for two players taking turns, and can't be combined with `memory`, `frame_stack` or `action_repeat`.
-* With `self_play="separate"`, `episodes`, `eval_every` and `save_buffer` aren't available in `train`, and both players share one list of controls.
+* With `self_play="separate"`, `episodes` and `save_buffer` aren't available in `train`, and both players share one list of controls.
 * `legal_fn` works with actions, choices and toggles, not continuous controls or `memory`.
-* `MultiAgent` runs in one process and doesn't support `memory` or `action_repeat`.
+* `MultiAgent` doesn't support `memory`, `action_repeat`, `start_training` or `export`.
+* `tune` doesn't work with self-play.
 * Chess is learnable, but general algorithms like PPO won't get near a real engine, which also searches ahead.
-* The number and size of observations and actions are part of a brain. Change them and you need to train again.
+* The number and size of observations and actions are part of a brain. You can add some with `resume="grow"`; other changes need a new brain.
 * Gymnasium's `Text`, `Sequence` and `Graph` spaces aren't supported.
 * SAC, TD3 and DQN don't save their memories unless you use `save_buffer=True`.
 
@@ -371,6 +444,26 @@ Pick the right command for your system at [pytorch.org](https://pytorch.org/get-
 Existing code and brains keep working. See the changelog below for the few differences.
 
 ## Changelog
+
+### 1.3.0
+
+**New**
+
+* `ai.start_training()` trains in the background while your game stays open, and `ai.refresh()` picks up the newest brain. If the game closes or crashes, training saves and ends by itself.
+* `ai.export("my_brain")` writes a brain that plays with only NumPy installed
+* `train(resume="grow")` keeps a trained brain when you add inputs or actions to the game
+* `ai.tune(minutes=20)` tries settings on your game and keeps the best
+* `eval_every` works with `self_play="separate"`
+* `MultiAgent` has `check()`, `summary()`, `debug_rewards()`, `pause()`, `unpause()` and, with `MultiAgent.parallel(...)`, `train(cores=...)`
+* `raw_output()["controls"]` gives every control by name, in its own units. The other keys are as before.
+
+**Fixed**
+
+* `act()` ignored `action_repeat` and `every=`, so the AI played a different game from the one it learned. Call it once per game step; it holds each decision as long as in training.
+* `resume=True` ignored a new `learning_rate`, which is now applied. A different `brain_size` or `algorithm` was ignored too, and is now a clear error. Settings you leave out still continue as saved.
+* `raw_output()` could look from the wrong side in self-play. It now uses the player whose turn it is, or `raw_output(player=...)`. The network window opens on the right side too.
+* `MultiAgent` lost named reward parts in `stats` and `evaluate()`
+* `stop()` was lost if it came just before training started, and one that came during setup replaced the saved brain with an untrained one. Now training doesn't start and the brain stays as it was.
 
 ### 1.2.0
 

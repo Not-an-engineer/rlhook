@@ -4,7 +4,7 @@ build-backend = "setuptools.build_meta"
 
 [project]
 name = "rlhook"
-version = "1.2.0"
+version = "1.3.0"
 description = "Plug-and-play reinforcement learning for Python games and simulations"
 readme = {file = "README.md", content-type = "text/markdown"}
 authors = [
@@ -27,6 +27,7 @@ dependencies = [
     "sb3-contrib>=2.4",
     "torch>=2.3",
     "numpy>=1.23",
+    "cloudpickle",
     "tqdm",
     "rich",
 ]
@@ -35,7 +36,7 @@ dependencies = [
 viewer = ["pygame-ce"]
 tensorboard = ["tensorboard"]
 chess = ["python-chess"]
-dev = ["pytest", "ruff", "build", "twine", "python-chess", "pygame-ce"]
+dev = ["pytest", "pytest-timeout", "ruff", "build", "twine", "python-chess", "pygame-ce"]
 
 [tool.setuptools]
 packages = ["rlhook"]

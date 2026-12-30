@@ -2,6 +2,7 @@
 from importlib.metadata import PackageNotFoundError, version
 
 from .algorithms import ALGORITHMS, register_algorithm
+from .background import RunStats, TrainingRun
 from .core import RLHook
 from .errors import (
     ActionError,
@@ -16,6 +17,7 @@ from .multiagent import MultiAgent
 from .observations import Audio, Grid, Image, Numbers, Video
 from .rewards import RewardReport, Shaping
 from .training import EvalResult, TrainingStats
+from .tuning import TuneResult
 
 try:
     __version__ = version("rlhook")
@@ -27,5 +29,5 @@ EasyTrainer = RLHook
 __all__ = [
     "ALGORITHMS", "ActionError", "Audio", "EasyTrainer", "EvalResult", "Grid", "Image", "IncompatibleAlgorithmError",
     "ModelMismatchError", "MultiAgent", "Numbers", "ObservationError", "RLHook", "RLHookError", "RLHookWarning",
-    "RewardError", "RewardReport", "Shaping", "TrainingStats", "Video", "register_algorithm",
+    "RewardError", "RewardReport", "RunStats", "Shaping", "TrainingRun", "TrainingStats", "TuneResult", "Video", "register_algorithm",
 ]  # fmt: skip
