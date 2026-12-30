@@ -50,7 +50,11 @@ if /i "!DO_GIT!"=="Y" (
     git add .
     git commit -m "!COMMIT_MSG!"
     git push
-    echo Pushed to GitHub!
+    if errorlevel 1 (
+        echo PUSH FAILED. See the message above. Your commit is saved on this computer.
+    ) else (
+        echo Pushed to GitHub.
+    )
 )
 
 echo.
